@@ -31,131 +31,268 @@ class DatabaseManager {
     }
 
     
-    /* ---------------------------------- */
-    /* Pool Handling                      */
-    /* ---------------------------------- */
+/* ---------------------------------- */
+/* Pool Handling (Advanced v2)        */
+/* ---------------------------------- */
 
-    async connect(config = {}) {
-        const driverName = config.driver ?? this.defaultDriver;
-        if (!driverName) throw new Error('No database driver registered');
+async connect(config = {}) {
+    const driverName = config.driver ?? this.defaultDriver;
 
-        const driver = this.drivers.get(driverName);
-        if (!driver) throw new Error(`Driver "${driverName}" not registered`);
+    if (!driverName) {
+        throw new Error("No database driver registered");
+    }
 
-        const key = this.getPoolKey(driverName, config);
+    const driver = this.drivers.get(driverName);
 
-        if (!this.pools.has(key)) {
-            this.pools.set(key, this.createPool(driver, config));
+    if (!driver) {
+        throw new Error(`Driver "${driverName}" not registered`);
+    }
+
+    const key = this.getPoolKey(driverName, config);
+
+    let pool = this.pools.get(key);
+
+    if (!pool) {
+        pool = this.createPool(driver, config);
+        this.pools.set(key, pool);
+    }
+
+    return pool.acquire();
+}
+
+getPoolKey(driver, config) {
+    const {
+        host = "localhost",
+        port = "",
+        database = "",
+        user = ""
+    } = config;
+
+    return JSON.stringify([driver, host, port, database, user]);
+}
+
+createPool(driver, config) {
+    const connections = new Set();
+    const queue = [];
+
+    let closed = false;
+    let creating = 0;
+
+    const max = Math.max(1, this.poolConfig.max || 10);
+    const acquireTimeout = this.poolConfig.acquireTimeout ?? 30000;
+    const idleTimeout = this.poolConfig.idleTimeout ?? 60000;
+
+    const createConnection = async () => {
+        creating++;
+
+        try {
+            const instance = await driver.createConnection(config);
+
+            if (!instance) {
+                throw new Error("Failed to create DB connection");
+            }
+
+            const connection = {
+                instance,
+                busy: true,
+                lastUsed: Date.now(),
+                createdAt: Date.now()
+            };
+
+            connections.add(connection);
+
+            return connection;
+        } finally {
+            creating--;
+        }
+    };
+
+    const destroy = async connection => {
+        if (!connections.has(connection)) return;
+
+        connections.delete(connection);
+
+        const instance = connection.instance;
+
+        try {
+            if (typeof instance.close === "function") {
+                await instance.close();
+            } else if (typeof instance.end === "function") {
+                await instance.end();
+            }
+        } catch (error) {
+            this.logger?.error?.("Connection destruction failed", error);
+        }
+    };
+
+    const isValid = async connection => {
+        try {
+            if (typeof driver.validateConnection === "function") {
+                return await driver.validateConnection(connection.instance);
+            }
+
+            if (typeof connection.instance.isValid === "function") {
+                return await connection.instance.isValid();
+            }
+
+            return true;
+        } catch {
+            return false;
+        }
+    };
+
+    const acquire = async () => {
+        if (closed) {
+            throw new Error("Pool is closed");
         }
 
-        return this.pools.get(key).acquire();
-    }
+        // Reuse an available connection.
+        for (const connection of connections) {
+            if (!connection.busy) {
+                connection.busy = true;
 
-    getPoolKey(driver, config) {
-        const { host = 'localhost', port = '', database = '', user = '' } = config;
-        return `${driver}:${host}:${port}:${database}:${user}`;
-    }
-
-    createPool(driver, config) {
-        const connections = [];
-        const queue = [];
-        let closed = false;
-
-        const createConnection = async () => {
-            const instance = await driver.createConnection(config);
-            if (!instance) throw new Error('Failed to create DB connection');
-
-            connections.push({
-                instance,
-                busy: false,
-                lastUsed: Date.now()
-            });
-
-            return instance;
-        };
-
-        const acquire = () =>
-            new Promise(async (resolve, reject) => {
-                if (closed) return reject(new Error('Pool is closed'));
-
-                const free = connections.find(c => !c.busy);
-                if (free) {
-                    free.busy = true;
-                    return resolve(free.instance);
+                if (await isValid(connection)) {
+                    return connection.instance;
                 }
 
-                if (connections.length < this.poolConfig.max) {
-                    try {
-                        const instance = await createConnection();
-                        const conn = connections.find(c => c.instance === instance);
-                        conn.busy = true;
-                        return resolve(instance);
-                    } catch (err) {
-                        return reject(err);
-                    }
+                await destroy(connection);
+                break;
+            }
+        }
+
+        // Create a new connection if capacity allows.
+        if (connections.size + creating < max) {
+            const connection = await createConnection();
+
+            if (closed) {
+                await destroy(connection);
+                throw new Error("Pool closed during connection creation");
+            }
+
+            return connection.instance;
+        }
+
+        // Wait for an available connection.
+        return new Promise((resolve, reject) => {
+            let timer;
+
+            const entry = {
+                resolve,
+                reject,
+                active: true
+            };
+
+            const remove = () => {
+                if (!entry.active) return false;
+
+                entry.active = false;
+                const index = queue.indexOf(entry);
+
+                if (index !== -1) {
+                    queue.splice(index, 1);
                 }
 
-                const timer = setTimeout(() => {
-                    queue.splice(queue.indexOf(entry), 1);
-                    reject(new Error('Acquire timeout'));
-                }, this.poolConfig.acquireTimeout);
+                clearTimeout(timer);
+                return true;
+            };
 
-                const entry = {
-                    resolve: instance => {
-                        clearTimeout(timer);
-                        resolve(instance);
+            if (acquireTimeout > 0) {
+                timer = setTimeout(() => {
+                    if (remove()) {
+                        reject(new Error("Database connection acquire timeout"));
                     }
-                };
+                }, acquireTimeout);
 
-                queue.push(entry);
-            });
+                timer.unref?.();
+            }
 
-        const release = instance => {
-            const conn = connections.find(c => c.instance === instance);
-            if (!conn) return;
+            queue.push(entry);
+        });
+    };
 
-            conn.busy = false;
-            conn.lastUsed = Date.now();
+    const release = instance => {
+        const connection = [...connections].find(
+            c => c.instance === instance
+        );
 
+        if (!connection || !connection.busy) {
+            return false;
+        }
+
+        connection.lastUsed = Date.now();
+        connection.busy = false;
+
+        while (queue.length) {
             const next = queue.shift();
-            if (next) {
-                conn.busy = true;
-                next.resolve(instance);
+
+            if (!next.active) continue;
+
+            next.active = false;
+            clearTimeout(next.timer);
+
+            connection.busy = true;
+            next.resolve(instance);
+
+            return true;
+        }
+
+        return true;
+    };
+
+    const cleanup = async () => {
+        if (closed) return;
+
+        const now = Date.now();
+
+        for (const connection of connections) {
+            if (
+                !connection.busy &&
+                connections.size > 1 &&
+                now - connection.lastUsed >= idleTimeout
+            ) {
+                await destroy(connection);
             }
-        };
+        }
+    };
 
-        const destroy = async instance => {
-            if (!instance) return;
-            if (typeof instance.close === 'function') await instance.close();
-            else if (typeof instance.end === 'function') await instance.end();
-        };
+    const close = async () => {
+        if (closed) return;
 
-        const cleanup = async () => {
-            const now = Date.now();
-            for (let i = connections.length - 1; i >= 0; i--) {
-                const c = connections[i];
-                if (!c.busy && now - c.lastUsed > this.poolConfig.idleTimeout) {
-                    connections.splice(i, 1);
-                    await destroy(c.instance);
-                }
-            }
-        };
+        closed = true;
+        clearInterval(interval);
 
-        const interval = setInterval(cleanup, this.poolConfig.idleTimeout);
-        interval.unref?.();
+        for (const entry of queue.splice(0)) {
+            if (!entry.active) continue;
 
-        return {
-            acquire,
-            release,
-            close: async () => {
-                closed = true;
-                clearInterval(interval);
-                for (const c of connections) await destroy(c.instance);
-                connections.length = 0;
-            }
-        };
-    }
+            entry.active = false;
+            clearTimeout(entry.timer);
+            entry.reject(new Error("Pool is shutting down"));
+        }
 
+        await Promise.all(
+            [...connections].map(destroy)
+        );
+    };
+
+    const interval = setInterval(cleanup, idleTimeout);
+    interval.unref?.();
+
+    return {
+        acquire,
+        release,
+        cleanup,
+        close,
+
+        getStats: () => ({
+            total: connections.size,
+            busy: [...connections].filter(c => c.busy).length,
+            idle: [...connections].filter(c => !c.busy).length,
+            creating,
+            waiting: queue.length,
+            closed
+        })
+    };
+}
 /* ---------------------------------- */
 /* Query Execution (v2)               */
 /* ---------------------------------- */
