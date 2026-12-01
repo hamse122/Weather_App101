@@ -80,74 +80,136 @@ function ensureIndex(index, length, name = "index") {
 }
 
 /* ---------------------------------- */
-/* Core Utilities */
+/* Core Utilities (v2)                */
 /* ---------------------------------- */
 
-export function removeDuplicates(arr) {
-  ensureArray(arr);
-  return [...new Set(arr)];
-}
+export function removeDuplicates(arr, options = {}) {
+    ensureArray(arr);
 
-export function uniqueBy(arr, keyFn) {
-  ensureArray(arr);
-  ensureFunction(keyFn, "keyFn");
+    const {
+        keyFn = null,
+        preserve = "first"
+    } = options;
 
-  const seen = new Set();
-  const result = [];
-
-  for (const item of arr) {
-    const key = keyFn(item);
-    if (!seen.has(key)) {
-      seen.add(key);
-      result.push(item);
+    if (keyFn !== null) {
+        ensureFunction(keyFn, "keyFn");
+        return uniqueBy(arr, keyFn, { preserve });
     }
-  }
 
-  return result;
+    if (preserve === "first") {
+        return [...new Set(arr)];
+    }
+
+    if (preserve === "last") {
+        return [...new Set(arr)].reverse().reverse();
+    }
+
+    throw new Error('preserve must be "first" or "last"');
 }
 
-export function chunkArray(arr, size) {
-  ensureArray(arr);
+export function uniqueBy(arr, keyFn, options = {}) {
+    ensureArray(arr);
+    ensureFunction(keyFn, "keyFn");
 
-  if (!Number.isInteger(size) || size <= 0) {
-    throw new RangeError("Chunk size must be a positive integer.");
-  }
+    const { preserve = "first" } = options;
 
-  const chunks = new Array(Math.ceil(arr.length / size));
+    if (!["first", "last"].includes(preserve)) {
+        throw new Error('preserve must be "first" or "last"');
+    }
 
-  for (let i = 0; i < arr.length; i += size) {
-    chunks[i / size] = arr.slice(i, i + size);
-  }
+    const seen = new Set();
+    const result = [];
 
-  return chunks;
+    if (preserve === "first") {
+        for (const item of arr) {
+            const key = keyFn(item);
+
+            if (!seen.has(key)) {
+                seen.add(key);
+                result.push(item);
+            }
+        }
+
+        return result;
+    }
+
+    const lastIndexes = new Map();
+
+    arr.forEach((item, index) => {
+        lastIndexes.set(keyFn(item), index);
+    });
+
+    arr.forEach((item, index) => {
+        if (lastIndexes.get(keyFn(item)) === index) {
+            result.push(item);
+        }
+    });
+
+    return result;
+}
+
+export function chunkArray(arr, size, options = {}) {
+    ensureArray(arr);
+
+    if (!Number.isSafeInteger(size) || size <= 0) {
+        throw new RangeError("Chunk size must be a positive safe integer.");
+    }
+
+    const { copy = true } = options;
+    const chunks = [];
+
+    for (let i = 0; i < arr.length; i += size) {
+        chunks.push(
+            copy
+                ? arr.slice(i, i + size)
+                : arr.subarray?.(i, i + size) ?? arr.slice(i, i + size)
+        );
+    }
+
+    return chunks;
 }
 
 export function flattenArray(arr, depth = Infinity) {
-  ensureArray(arr);
+    ensureArray(arr);
 
-  if (depth !== Infinity && (!Number.isInteger(depth) || depth < 0)) {
-    throw new RangeError("Depth must be a non-negative integer or Infinity.");
-  }
-
-  if (depth === 0) return [...arr];
-
-  return typeof arr.flat === "function"
-    ? arr.flat(depth)
-    : _flattenPolyfill(arr, depth);
-}
-
-function _flattenPolyfill(arr, depth, result = []) {
-  for (const item of arr) {
-    if (isArray(item) && depth > 0) {
-      _flattenPolyfill(item, depth === Infinity ? Infinity : depth - 1, result);
-    } else {
-      result.push(item);
+    if (
+        depth !== Infinity &&
+        (!Number.isSafeInteger(depth) || depth < 0)
+    ) {
+        throw new RangeError(
+            "Depth must be a non-negative safe integer or Infinity."
+        );
     }
-  }
 
-  return result;
+    if (depth === 0) return [...arr];
+
+    const result = [];
+    const stack = [];
+
+    for (let i = arr.length - 1; i >= 0; i--) {
+        stack.push({ value: arr[i], depth });
+    }
+
+    while (stack.length) {
+        const current = stack.pop();
+        const { value, depth: currentDepth } = current;
+
+        if (Array.isArray(value) && currentDepth > 0) {
+            for (let i = value.length - 1; i >= 0; i--) {
+                stack.push({
+                    value: value[i],
+                    depth: currentDepth === Infinity
+                        ? Infinity
+                        : currentDepth - 1
+                });
+            }
+        } else {
+            result.push(value);
+        }
+    }
+
+    return result;
 }
-
 /* ---------------------------------- */
 /* Random & Sampling */
 /* ---------------------------------- */
