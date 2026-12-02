@@ -18,60 +18,112 @@ class URLShortener {
     }
 
 /* -------------------------
-   INTERNAL UTILITIES (v3)
+   INTERNAL UTILITIES (v4)
 ------------------------- */
 
 validateUrl(longUrl) {
-    try {
-        const url = new URL(longUrl.trim());
-
-        if (!["http:", "https:"].includes(url.protocol)) {
-            throw new Error("Only HTTP/HTTPS URLs are allowed");
-        }
-
-        const host = url.hostname.toLowerCase();
-
-        // Optional security checks
-        if (this.allowPrivate !== true) {
-            if (
-                host === "localhost" ||
-                host === "::1" ||
-                /^127\./.test(host) ||
-                /^10\./.test(host) ||
-                /^192\.168\./.test(host) ||
-                /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
-            ) {
-                throw new Error("Private/local addresses are not allowed");
-            }
-        }
-
-        // Remove URL fragment for consistency
-        url.hash = "";
-
-        return url.toString();
-
-    } catch (err) {
-        throw new Error(err.message || "Invalid URL");
+    if (typeof longUrl !== "string" || !longUrl.trim()) {
+        throw new TypeError("URL must be a non-empty string");
     }
+
+    let url;
+
+    try {
+        url = new URL(longUrl.trim());
+    } catch {
+        throw new Error("Invalid URL format");
+    }
+
+    if (!["http:", "https:"].includes(url.protocol)) {
+        throw new Error("Only HTTP/HTTPS URLs are allowed");
+    }
+
+    if (url.username || url.password) {
+        throw new Error("URLs containing credentials are not allowed");
+    }
+
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+
+    if (this.allowPrivate !== true && this.isPrivateHost(host)) {
+        throw new Error("Private/local addresses are not allowed");
+    }
+
+    url.hash = "";
+
+    return url.toString();
 }
+
+/* -------------------------
+   IP / HOST SECURITY
+------------------------- */
+
+isPrivateHost(host) {
+    if (
+        host === "localhost" ||
+        host.endsWith(".localhost") ||
+        host.endsWith(".local") ||
+        host === "::" ||
+        host === "::1" ||
+        host.startsWith("fc") ||
+        host.startsWith("fd") ||
+        /^fe[89ab]/i.test(host)
+    ) {
+        return true;
+    }
+
+    const parts = host.split(".").map(Number);
+
+    if (
+        parts.length === 4 &&
+        parts.every(n => Number.isInteger(n) && n >= 0 && n <= 255)
+    ) {
+        const [a, b] = parts;
+
+        return (
+            a === 0 ||
+            a === 10 ||
+            a === 127 ||
+            a >= 224 ||
+            (a === 169 && b === 254) ||
+            (a === 172 && b >= 16 && b <= 31) ||
+            (a === 192 && b === 168)
+        );
+    }
+
+    return false;
+}
+
+/* -------------------------
+   RANDOM SHORT CODE
+------------------------- */
 
 generateCode(length = this.codeLength) {
     const chars = this.characters;
-    const charsLength = chars.length;
 
+    if (
+        typeof length !== "number" ||
+        !Number.isSafeInteger(length) ||
+        length < 1 ||
+        length > 256
+    ) {
+        throw new RangeError("Invalid code length");
+    }
+
+    if (typeof chars !== "string" || chars.length < 2 || chars.length > 256) {
+        throw new Error("Invalid character set");
+    }
+
+    const maxByte = 256 - (256 % chars.length);
     let code = "";
 
     while (code.length < length) {
-        const bytes = crypto.randomBytes(length * 2);
+        const remaining = length - code.length;
+        const bytes = crypto.randomBytes(Math.max(16, remaining * 2));
 
         for (const byte of bytes) {
+            if (byte >= maxByte) continue;
 
-            // Rejection sampling (avoids modulo bias)
-            const max = 256 - (256 % charsLength);
-
-            if (byte >= max) continue;
-
-            code += chars[byte % charsLength];
+            code += chars[byte % chars.length];
 
             if (code.length === length) break;
         }
@@ -80,50 +132,84 @@ generateCode(length = this.codeLength) {
     return code;
 }
 
+/* -------------------------
+   HASH GENERATION
+------------------------- */
+
 generateHashCode(longUrl) {
+    if (typeof longUrl !== "string" || !longUrl) {
+        throw new TypeError("URL must be a non-empty string");
+    }
+
     return crypto
         .createHash("sha256")
-        .update(longUrl + (this.hashSalt || ""))
+        .update(String(this.hashSalt || "") + ":" + longUrl)
         .digest("base64url")
-        .substring(0, this.codeLength);
+        .slice(0, this.codeLength);
 }
+
+/* -------------------------
+   CAPACITY MANAGEMENT
+------------------------- */
 
 ensureCapacity() {
     if (this.urls.size < this.maxUrls) return;
 
+    if (this.maxUrls <= 0) {
+        throw new Error("Maximum URL capacity reached");
+    }
+
     let oldestKey = null;
     let oldestTime = Infinity;
 
-    for (const [key, value] of this.urls) {
+    for (const [key, entry] of this.urls) {
+        const accessed = entry.lastAccessed
+            ? new Date(entry.lastAccessed).getTime()
+            : entry.createdAt
+                ? new Date(entry.createdAt).getTime()
+                : 0;
 
-        const time =
-            value.lastAccessed?.getTime?.() ??
-            value.createdAt?.getTime?.() ??
-            0;
-
-        if (time < oldestTime) {
-            oldestTime = time;
+        if (accessed < oldestTime) {
+            oldestTime = accessed;
             oldestKey = key;
         }
     }
 
-    if (oldestKey) {
+    if (oldestKey !== null) {
         const entry = this.urls.get(oldestKey);
 
-        this.urlIndex.delete(entry.longUrl);
         this.urls.delete(oldestKey);
+
+        if (entry?.longUrl) {
+            this.urlIndex.delete(entry.longUrl);
+        }
+
+        this.emit?.("evict", {
+            code: oldestKey,
+            longUrl: entry?.longUrl
+        });
     }
 }
 
-checkRateLimit(key = "global") {
+/* -------------------------
+   RATE LIMITING
+------------------------- */
 
+checkRateLimit(key = "global") {
     const now = Date.now();
-    const windowMs = this.rateWindow ?? 60000;
+    const windowMs = this.rateWindow ?? 60_000;
+
+    if (!Number.isFinite(windowMs) || windowMs <= 0) {
+        throw new Error("Invalid rate-limit window");
+    }
+
+    if (!Number.isFinite(this.rateLimit) || this.rateLimit < 1) {
+        throw new Error("Invalid rate limit configuration");
+    }
 
     let data = this.requestMap.get(key);
 
     if (!data || now >= data.resetTime) {
-
         data = {
             count: 0,
             resetTime: now + windowMs
@@ -132,63 +218,107 @@ checkRateLimit(key = "global") {
         this.requestMap.set(key, data);
     }
 
-    if (++data.count > this.rateLimit) {
-        throw new Error("Rate limit exceeded.");
+    if (data.count >= this.rateLimit) {
+        throw new Error("Rate limit exceeded. Try again later.");
     }
 
-    // Cleanup expired entries occasionally
-    if (Math.random() < 0.02) {
-        for (const [k, v] of this.requestMap) {
-            if (now >= v.resetTime) {
-                this.requestMap.delete(k);
+    data.count++;
+
+    // Periodically remove expired records.
+    if (!this._lastRateCleanup || now - this._lastRateCleanup > windowMs) {
+        this._lastRateCleanup = now;
+
+        for (const [entryKey, entry] of this.requestMap) {
+            if (now >= entry.resetTime) {
+                this.requestMap.delete(entryKey);
             }
         }
     }
+
+    return {
+        remaining: Math.max(0, this.rateLimit - data.count),
+        resetAt: data.resetTime
+    };
 }
 
-startAutoCleanup() {
+/* -------------------------
+   AUTOMATIC URL CLEANUP
+------------------------- */
 
+startAutoCleanup() {
     if (this._cleanupTimer) {
         clearInterval(this._cleanupTimer);
+        this._cleanupTimer = null;
+    }
+
+    if (
+        !Number.isFinite(this.cleanupInterval) ||
+        this.cleanupInterval <= 0
+    ) {
+        throw new Error("Invalid cleanup interval");
     }
 
     this._cleanupTimer = setInterval(() => {
-
         const now = Date.now();
 
-        for (const [code, data] of this.urls) {
+        for (const [code, entry] of this.urls) {
+            if (!entry.expiresAt) continue;
 
-            if (
-                data.expiresAt &&
-                now >= new Date(data.expiresAt).getTime()
-            ) {
-                this.urlIndex.delete(data.longUrl);
+            const expiresAt = new Date(entry.expiresAt).getTime();
+
+            if (!Number.isFinite(expiresAt) || now >= expiresAt) {
                 this.urls.delete(code);
+
+                if (entry.longUrl) {
+                    this.urlIndex.delete(entry.longUrl);
+                }
+
+                this.emit?.("expired", {
+                    code,
+                    longUrl: entry.longUrl
+                });
             }
         }
-
     }, this.cleanupInterval);
 
     this._cleanupTimer.unref?.();
+
+    return this;
 }
 
-normalizeCode(code) {
+/* -------------------------
+   TIMER MANAGEMENT
+------------------------- */
 
-    if (typeof code !== "string") {
-        throw new Error("Short code must be a string");
+stopAutoCleanup() {
+    if (this._cleanupTimer) {
+        clearInterval(this._cleanupTimer);
+        this._cleanupTimer = null;
     }
 
-    code = code.trim();
+    return this;
+}
+
+/* -------------------------
+   SHORT CODE NORMALIZATION
+------------------------- */
+
+normalizeCode(code) {
+    if (typeof code !== "string") {
+        throw new TypeError("Short code must be a string");
+    }
+
+    const normalized = code.trim();
 
     if (
-        code.length === 0 ||
-        code.length > 128 ||
-        !/^[A-Za-z0-9_-]+$/.test(code)
+        normalized.length < 1 ||
+        normalized.length > 128 ||
+        !/^[A-Za-z0-9_-]+$/.test(normalized)
     ) {
         throw new Error("Invalid short code format");
     }
 
-    return code;
+    return normalized;
 }
   /* -------------------------
    CORE FEATURES (v2)
