@@ -47,22 +47,23 @@ export class BackupSystem {
   }
 
 /* =======================================================
- * Events (Advanced v2)
- * - Handler validation
- * - Once listeners
- * - Safe iteration during mutations
- * - Async event support
- * - Listener cleanup
- * - Error isolation
+ * Events (Advanced v3 - Production Edition)
  * ======================================================= */
 
-on(event, handler, { once = false, priority = 0, signal } = {}) {
+on(event, handler, {
+    once = false,
+    priority = 0,
+    signal,
+    context = null
+} = {}) {
     if (typeof handler !== "function") {
         throw new TypeError("Event handler must be a function");
     }
 
-    if (signal?.aborted) {
-        return () => {};
+    if (signal?.aborted) return () => {};
+
+    if (!(this.events instanceof Map)) {
+        this.events = new Map();
     }
 
     if (!this.events.has(event)) {
@@ -75,26 +76,48 @@ on(event, handler, { once = false, priority = 0, signal } = {}) {
         return () => this.off(event, handler);
     }
 
-    const entry = { handler, once, priority: Number(priority) || 0 };
+    const entry = {
+        handler,
+        once: Boolean(once),
+        priority: Number.isFinite(Number(priority))
+            ? Number(priority)
+            : 0,
+        context,
+        createdAt: Date.now()
+    };
 
     handlers.set(handler, entry);
 
-    const unsubscribe = () => this.off(event, handler);
-
-    signal?.addEventListener("abort", unsubscribe, { once: true });
-
-    return () => {
+    const unsubscribe = () => {
         signal?.removeEventListener("abort", unsubscribe);
-        unsubscribe();
+        return this.off(event, handler);
     };
+
+    signal?.addEventListener("abort", unsubscribe, {
+        once: true
+    });
+
+    return unsubscribe;
 }
+
+/* -------------------------
+   Once Listener
+------------------------- */
 
 once(event, handler, options = {}) {
-    return this.on(event, handler, { ...options, once: true });
+    return this.on(event, handler, {
+        ...options,
+        once: true
+    });
 }
+
+/* -------------------------
+   Remove Listener
+------------------------- */
 
 off(event, handler) {
     const handlers = this.events.get(event);
+
     if (!handlers) return false;
 
     const removed = handlers.delete(handler);
@@ -106,57 +129,120 @@ off(event, handler) {
     return removed;
 }
 
+/* -------------------------
+   Internal Dispatch
+------------------------- */
+
+_getHandlers(event) {
+    const direct = this.events.get(event);
+    const wildcard = this.events.get("*");
+
+    const snapshot = [];
+
+    if (direct) {
+        snapshot.push(
+            ...[...direct.values()].map(entry => ({
+                ...entry,
+                sourceEvent: event
+            }))
+        );
+    }
+
+    if (wildcard && event !== "*") {
+        snapshot.push(
+            ...[...wildcard.values()].map(entry => ({
+                ...entry,
+                sourceEvent: "*"
+            }))
+        );
+    }
+
+    return snapshot.sort(
+        (a, b) => b.priority - a.priority
+    );
+}
+
+_isActive(entry) {
+    return this.events
+        .get(entry.sourceEvent)
+        ?.get(entry.handler) === entry.originalEntry;
+}
+
+/* -------------------------
+   Synchronous Emit
+------------------------- */
+
 emit(event, payload) {
-    const handlers = this.events.get(event);
-    if (!handlers?.size) return false;
+    const handlers = this._getHandlers(event);
 
-    const snapshot = [...handlers.values()]
-        .sort((a, b) => b.priority - a.priority);
+    if (!handlers.length) return false;
 
-    for (const entry of snapshot) {
-        // A listener may have been removed during dispatch.
-        if (handlers.get(entry.handler) !== entry) continue;
+    for (const entry of handlers) {
+        const original = this.events
+            .get(entry.sourceEvent)
+            ?.get(entry.handler);
 
-        if (entry.once) {
-            this.off(event, entry.handler);
+        if (!original) continue;
+
+        // Verify listener still exists
+        if (original !== entry.originalEntry &&
+            entry.originalEntry !== undefined) {
+            continue;
+        }
+
+        if (original.once) {
+            this.off(entry.sourceEvent, entry.handler);
         }
 
         try {
-            const result = entry.handler(payload);
+            const result = original.handler.call(
+                original.context,
+                payload,
+                event
+            );
 
             if (result && typeof result.then === "function") {
                 result.catch(err => {
-                    console.error(`[Events] Async handler failed for "${String(event)}":`, err);
+                    this._handleEventError?.(err, event);
                 });
             }
+
         } catch (err) {
-            console.error(`[Events] Handler failed for "${String(event)}":`, err);
+            this._handleEventError?.(err, event);
         }
     }
 
     return true;
 }
 
+/* -------------------------
+   Async Sequential Emit
+------------------------- */
+
 async emitAsync(event, payload) {
-    const handlers = this.events.get(event);
-    if (!handlers?.size) return [];
-
-    const snapshot = [...handlers.values()]
-        .sort((a, b) => b.priority - a.priority);
-
+    const handlers = this._getHandlers(event);
     const results = [];
 
-    for (const entry of snapshot) {
-        if (handlers.get(entry.handler) !== entry) continue;
+    for (const entry of handlers) {
+        const handlersMap = this.events.get(entry.sourceEvent);
+        const original = handlersMap?.get(entry.handler);
 
-        if (entry.once) {
-            this.off(event, entry.handler);
+        if (!original) continue;
+
+        if (original.once) {
+            this.off(entry.sourceEvent, entry.handler);
         }
 
         try {
-            results.push(await entry.handler(payload));
+            results.push(
+                await original.handler.call(
+                    original.context,
+                    payload,
+                    event
+                )
+            );
         } catch (err) {
-            console.error(`[Events] Handler failed for "${String(event)}":`, err);
+            this._handleEventError?.(err, event);
             results.push(undefined);
         }
     }
@@ -164,9 +250,87 @@ async emitAsync(event, payload) {
     return results;
 }
 
+/* -------------------------
+   Async Parallel Emit
+------------------------- */
+
+async emitParallel(event, payload) {
+    const handlers = this._getHandlers(event);
+
+    const tasks = handlers.map(async entry => {
+        const original = this.events
+            .get(entry.sourceEvent)
+            ?.get(entry.handler);
+
+        if (!original) return undefined;
+
+        if (original.once) {
+            this.off(entry.sourceEvent, entry.handler);
+        }
+
+        try {
+            return await original.handler.call(
+                original.context,
+                payload,
+                event
+            );
+        } catch (err) {
+            this._handleEventError?.(err, event);
+            return undefined;
+        }
+    });
+
+    return Promise.all(tasks);
+}
+
+/* -------------------------
+   Event Error Handling
+------------------------- */
+
+_handleEventError(error, event) {
+    if (typeof this.onError === "function") {
+        try {
+            this.onError(error, event);
+        } catch (handlerError) {
+            console.error("[Events] Error handler failed:", handlerError);
+        }
+    } else {
+        console.error(
+            `[Events] Handler failed for "${String(event)}":`,
+            error
+        );
+    }
+}
+
+/* -------------------------
+   Listener Statistics
+------------------------- */
+
 listenerCount(event) {
     return this.events.get(event)?.size ?? 0;
 }
+
+eventNames() {
+    return [...this.events.keys()];
+}
+
+getEventStats() {
+    const stats = {};
+
+    for (const [event, handlers] of this.events) {
+        stats[String(event)] = {
+            listeners: handlers.size,
+            once: [...handlers.values()]
+                .filter(entry => entry.once).length
+        };
+    }
+
+    return stats;
+}
+
+/* -------------------------
+   Remove All Listeners
+------------------------- */
 
 removeAllListeners(event) {
     if (event !== undefined) {
@@ -177,7 +341,6 @@ removeAllListeners(event) {
 
     return this;
 }
-
   /* =======================================================
    * Backup Creation
    * ======================================================= */
