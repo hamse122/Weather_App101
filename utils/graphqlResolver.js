@@ -62,61 +62,173 @@ class GraphQLResolver {
         return fn(parent, args, ctx, info);
     }
 
-    // -------------------------
-    // EXECUTION PIPELINE
-    // -------------------------
-    async executeMiddleware(stack, parent, args, ctx, info, resolverFn) {
-        let index = 0;
+// -------------------------
+// EXECUTION PIPELINE (v3)
+// -------------------------
 
-        const next = async () => {
-            if (index < stack.length) {
-                return stack[index++](parent, args, ctx, info, next);
-            }
+async executeMiddleware(stack, parent, args, ctx, info, resolverFn) {
+    let index = -1;
+
+    const dispatch = async (position) => {
+        if (position <= index) {
+            throw new Error("next() called multiple times");
+        }
+
+        index = position;
+
+        if (position >= stack.length) {
             return resolverFn(parent, args, ctx, info);
+        }
+
+        const middleware = stack[position];
+
+        if (typeof middleware !== "function") {
+            throw new TypeError(`Invalid middleware at index ${position}`);
+        }
+
+        return middleware(
+            parent,
+            args,
+            ctx,
+            info,
+            () => dispatch(position + 1)
+        );
+    };
+
+    return dispatch(0);
+}
+
+async resolve(parent, args, context, info) {
+    const { parentType, fieldName } = info;
+
+    const config = this.getResolver(parentType.name, fieldName);
+
+    if (!config) {
+        return parent?.[fieldName];
+    }
+
+    let serializedArgs;
+
+    try {
+        serializedArgs = JSON.stringify(args ?? {});
+    } catch {
+        throw new Error("Unable to serialize resolver arguments");
+    }
+
+    const cacheKey = `${parentType.name}.${fieldName}:${serializedArgs}`;
+
+    const cacheEnabled =
+        this.enableCache &&
+        config.cache &&
+        !context?.bypassCache;
+
+    // -------------------------
+    // CACHE LOOKUP
+    // -------------------------
+
+    if (cacheEnabled) {
+        const cached = this.cache.get(cacheKey);
+
+        if (cached !== undefined) {
+            if (
+                cached &&
+                typeof cached === "object" &&
+                Object.hasOwn(cached, "expiresAt")
+            ) {
+                if (
+                    cached.expiresAt === null ||
+                    cached.expiresAt > Date.now()
+                ) {
+                    return cached.value;
+                }
+
+                this.cache.delete(cacheKey);
+            } else {
+                // Backward compatibility with existing cache entries
+                return cached;
+            }
+        }
+    }
+
+    try {
+        // -------------------------
+        // RESOLVER
+        // -------------------------
+
+        const resolverFn = async (p, a, c, i) => {
+            if (typeof config.resolver !== "function") {
+                throw new TypeError(
+                    `Resolver ${parentType.name}.${fieldName} is not a function`
+                );
+            }
+
+            return this.applyDirectives(
+                config.resolver,
+                p,
+                a,
+                c,
+                i
+            );
         };
 
-        return next();
-    }
+        // -------------------------
+        // MIDDLEWARE
+        // -------------------------
 
-    async resolve(parent, args, context, info) {
-        const { parentType, fieldName } = info;
-        const config = this.getResolver(parentType.name, fieldName);
+        const middlewareStack = [
+            ...(this.globalMiddleware || []),
+            ...(config.middleware || [])
+        ];
 
-        if (!config) {
-            return parent?.[fieldName];
+        const result = await this.executeMiddleware(
+            middlewareStack,
+            parent,
+            args,
+            context,
+            info,
+            resolverFn
+        );
+
+        // -------------------------
+        // CACHE STORAGE
+        // -------------------------
+
+        if (cacheEnabled) {
+            const ttl = config.cacheTTL ?? 0;
+
+            this.cache.set(cacheKey, {
+                value: result,
+                expiresAt: ttl > 0
+                    ? Date.now() + ttl
+                    : null
+            });
         }
 
-        const cacheKey = `${parentType.name}.${fieldName}:${JSON.stringify(args)}`;
+        return result;
 
-        if (this.enableCache && config.cache && this.cache.has(cacheKey)) {
-            return this.cache.get(cacheKey);
-        }
+    } catch (error) {
 
-        try {
-            const resolverFn = async (p, a, c, i) =>
-                this.applyDirectives(config.resolver, p, a, c, i);
+        // -------------------------
+        // ERROR HANDLING
+        // -------------------------
 
-            const result = await this.executeMiddleware(
-                [...this.globalMiddleware, ...config.middleware],
-                parent,
-                args,
-                context,
-                info,
-                resolverFn
-            );
-
-            if (this.enableCache && config.cache) {
-                this.cache.set(cacheKey, result);
+        if (typeof this.onError === "function") {
+            try {
+                await this.onError(error, {
+                    parent,
+                    args,
+                    context,
+                    info,
+                    resolver: `${parentType.name}.${fieldName}`
+                });
+            } catch (handlerError) {
+                error.handlerError = handlerError;
             }
-
-            return result;
-        } catch (error) {
-            if (this.onError) {
-                this.onError(error, { parent, args, context, info });
-            }
-            throw error;
         }
+
+        throw error;
     }
+}
 
     // -------------------------
     // BUILD GRAPHQL RESOLVERS
