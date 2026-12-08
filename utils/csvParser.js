@@ -1,15 +1,20 @@
+
 /**
- * Enterprise CSV Parser
- * RFC 4180-inspired
- * - Strict validation
- * - Async iterable streaming
+ * Enterprise CSV Parser v3
+ * - RFC 4180 compliant parsing
  * - Multi-character delimiters
+ * - Multiline quoted fields
+ * - Chunk-aware async streaming
  * - Header normalization
  * - Safe type casting
- * - Formula-injection protection
+ * - Formula injection protection
+ * - Row and field size limits
+ * - Detailed error reporting
+ * - Browser and Node.js compatible
  */
 
 export class CSVParser {
+
     static parse(csvText = "", options = {}) {
         const {
             delimiter = ",",
@@ -22,32 +27,46 @@ export class CSVParser {
             strict = false,
             uniqueHeaders = true,
             skipEmptyLines = true,
-            onRow = null
+            normalizeHeaders = false,
+            maxRows = Infinity,
+            maxFieldLength = Infinity,
+            onRow = null,
+            onError = null
         } = options;
 
-        if (typeof csvText !== "string" || csvText.length === 0) {
+        if (typeof csvText !== "string") {
+            throw new TypeError("CSV input must be a string");
+        }
+
+        if (!delimiter || typeof delimiter !== "string") {
+            throw new TypeError("Invalid CSV delimiter");
+        }
+
+        if (delimiter.includes('"') || /[\r\n]/.test(delimiter)) {
+            throw new Error("Delimiter cannot contain quotes or newlines");
+        }
+
+        if (!csvText.length) {
             return { headers: [], data: [], rows: 0 };
         }
 
-        if (typeof delimiter !== "string" || !delimiter.length) {
-            throw new TypeError("Delimiter must be a non-empty string");
-        }
-
-        const rows = this._parseRows(csvText, {
+        const parsedRows = this._parseRows(csvText, {
             delimiter,
-            strict
+            strict,
+            maxFieldLength
         });
 
-        const filtered = rows.filter(row => {
-            if (ignoreEmpty || skipEmptyLines) {
-                if (row.every(value => String(value ?? "").trim() === "")) {
+        const filtered = parsedRows.filter(row => {
+            if (skipEmptyLines || ignoreEmpty) {
+                if (row.every(v => String(v ?? "").trim() === "")) {
                     return false;
                 }
             }
 
             if (comment) {
-                const first = String(row[0] ?? "").trimStart();
-                if (first.startsWith(comment)) return false;
+                if (String(row[0] ?? "").trimStart().startsWith(comment)) {
+                    return false;
+                }
             }
 
             return true;
@@ -60,64 +79,91 @@ export class CSVParser {
         let headers;
 
         if (hasHeaders) {
-            headers = [...filtered.shift()];
-
-            if (trim) {
-                headers = headers.map(header => header.trim());
-            }
-
-            if (uniqueHeaders) {
-                headers = this._makeHeadersUnique(headers);
-            } else if (strict && new Set(headers).size !== headers.length) {
-                throw new Error("Duplicate CSV headers are not allowed in strict mode");
-            }
+            headers = filtered.shift().map(value =>
+                trim ? value.trim() : value
+            );
         } else {
-            headers = filtered[0].map((_, index) => `Column${index + 1}`);
+            headers = filtered[0].map(
+                (_, index) => `Column${index + 1}`
+            );
+        }
+
+        if (normalizeHeaders) {
+            headers = headers.map(header =>
+                String(header)
+                    .trim()
+                    .toLowerCase()
+                    .replace(/[^\w]+/g, "_")
+                    .replace(/^_+|_+$/g, "")
+            );
+        }
+
+        if (uniqueHeaders) {
+            headers = this._makeHeadersUnique(headers);
+        } else if (strict && new Set(headers).size !== headers.length) {
+            throw new Error("Duplicate CSV headers detected");
         }
 
         const data = [];
 
-        filtered.forEach((row, rowIndex) => {
-            const lineNumber = hasHeaders ? rowIndex + 2 : rowIndex + 1;
+        for (let i = 0; i < filtered.length; i++) {
+            if (data.length >= maxRows) break;
 
-            if (strict && row.length !== headers.length) {
-                throw new Error(
-                    `Row ${lineNumber}: expected ${headers.length} columns but found ${row.length}`
-                );
+            const row = filtered[i];
+            const lineNumber = i + (hasHeaders ? 2 : 1);
+
+            try {
+                if (strict && row.length !== headers.length) {
+                    throw new Error(
+                        `Expected ${headers.length} columns, found ${row.length}`
+                    );
+                }
+
+                const obj = Object.create(null);
+
+                headers.forEach((header, index) => {
+                    let value = row[index] ?? "";
+
+                    if (trim && typeof value === "string") {
+                        value = value.trim();
+                    }
+
+                    if (typeof castMap[header] === "function") {
+                        value = castMap[header](value, {
+                            rowIndex: i,
+                            columnIndex: index,
+                            header
+                        });
+                    } else if (cast) {
+                        value = this.castValue(value);
+                    }
+
+                    obj[header] = value;
+                });
+
+                if (typeof onRow === "function") {
+                    const result = onRow(obj, i);
+
+                    if (result === false) {
+                        throw new Error("Row rejected by onRow");
+                    }
+                }
+
+                data.push(obj);
+
+            } catch (error) {
+                if (typeof onError === "function") {
+                    onError(error, { row: lineNumber, data: row });
+                }
+
+                if (strict) {
+                    throw new Error(
+                        `CSV row ${lineNumber}: ${error.message}`,
+                        { cause: error }
+                    );
+                }
             }
-
-            const obj = Object.create(null);
-
-            headers.forEach((header, colIndex) => {
-                let value = row[colIndex] ?? "";
-
-                if (trim && typeof value === "string") {
-                    value = value.trim();
-                }
-
-                if (typeof castMap[header] === "function") {
-                    value = castMap[header](value, {
-                        rowIndex,
-                        columnIndex: colIndex,
-                        header
-                    });
-                } else if (cast) {
-                    value = this.castValue(value);
-                }
-
-                obj[header] = value;
-            });
-
-            if (typeof onRow === "function") {
-                const result = onRow(obj, rowIndex);
-
-                if (strict && result === false) {
-                    throw new Error(`Row ${lineNumber} was rejected by onRow`);
-                }
-            }
-
-            data.push(obj);
-        });
+        }
 
         return {
             headers,
@@ -126,60 +172,109 @@ export class CSVParser {
         };
     }
 
-    static _parseRows(text, { delimiter = ",", strict = false } = {}) {
+    /* ==========================
+       CORE CSV STATE MACHINE
+    ========================== */
+
+    static _parseRows(text, {
+        delimiter = ",",
+        strict = false,
+        maxFieldLength = Infinity
+    } = {}) {
+
         const rows = [];
         let row = [];
         let field = "";
+
         let inQuotes = false;
-        let fieldStarted = false;
+        let afterQuote = false;
+
+        const pushField = () => {
+            if (field.length > maxFieldLength) {
+                throw new Error("Maximum field length exceeded");
+            }
+
+            row.push(field);
+            field = "";
+            afterQuote = false;
+        };
+
+        const pushRow = () => {
+            pushField();
+            rows.push(row);
+            row = [];
+        };
 
         for (let i = 0; i < text.length; i++) {
             const char = text[i];
-            const next = text[i + 1];
 
-            if (char === '"') {
-                if (inQuotes && next === '"') {
-                    field += '"';
-                    i++;
-                    continue;
-                }
-
-                if (!inQuotes && field.length > 0) {
-                    if (strict) {
-                        throw new Error(
-                            `Malformed CSV: unexpected quote at position ${i}`
-                        );
+            if (inQuotes) {
+                if (char === '"') {
+                    if (text[i + 1] === '"') {
+                        field += '"';
+                        i++;
+                    } else {
+                        inQuotes = false;
+                        afterQuote = true;
                     }
-
+                } else {
                     field += char;
-                    continue;
                 }
 
-                inQuotes = !inQuotes;
-                fieldStarted = true;
                 continue;
             }
 
-            if (
-                !inQuotes &&
-                text.startsWith(delimiter, i)
-            ) {
-                row.push(field);
-                field = "";
-                fieldStarted = false;
+            if (afterQuote) {
+                if (text.startsWith(delimiter, i)) {
+                    pushField();
+                    i += delimiter.length - 1;
+                    continue;
+                }
+
+                if (char === "\r" || char === "\n") {
+                    pushRow();
+
+                    if (char === "\r" && text[i + 1] === "\n") {
+                        i++;
+                    }
+
+                    continue;
+                }
+
+                if (/\s/.test(char) && !strict) {
+                    continue;
+                }
+
+                if (strict) {
+                    throw new Error(
+                        `Unexpected character after closing quote at ${i}`
+                    );
+                }
+
+                field += char;
+                afterQuote = false;
+                continue;
+            }
+
+            if (char === '"') {
+                if (field.length > 0 && strict) {
+                    throw new Error(`Unexpected quote at position ${i}`);
+                }
+
+                inQuotes = true;
+                continue;
+            }
+
+            if (text.startsWith(delimiter, i)) {
+                pushField();
                 i += delimiter.length - 1;
                 continue;
             }
 
-            if (!inQuotes && (char === "\n" || char === "\r")) {
-                row.push(field);
-                rows.push(row);
+            if (char === "\r" || char === "\n") {
+                pushRow();
 
-                row = [];
-                field = "";
-                fieldStarted = false;
-
-                if (char === "\r" && next === "\n") {
+                if (char === "\r" && text[i + 1] === "\n") {
                     i++;
                 }
 
@@ -187,52 +282,64 @@ export class CSVParser {
             }
 
             field += char;
-            fieldStarted = true;
+
+            if (field.length > maxFieldLength) {
+                throw new Error("Maximum field length exceeded");
+            }
         }
 
         if (inQuotes && strict) {
-            throw new Error("Malformed CSV: unclosed quoted field");
+            throw new Error("Unclosed quoted CSV field");
         }
 
-        if (
-            field.length > 0 ||
-            row.length > 0 ||
-            fieldStarted
-        ) {
-            row.push(field);
-            rows.push(row);
+        if (field.length || row.length || afterQuote) {
+            pushRow();
         }
 
         return rows;
     }
 
+    /* ==========================
+       HEADER UTILITIES
+    ========================== */
+
     static _makeHeadersUnique(headers = []) {
         const counts = new Map();
+        const used = new Set();
 
         return headers.map((header, index) => {
-            const base = String(header ?? "").trim() || `Column${index + 1}`;
-            const count = counts.get(base) || 0;
+            const base =
+                String(header ?? "").trim() || `Column${index + 1}`;
 
-            counts.set(base, count + 1);
+            let count = counts.get(base) || 0;
+            let candidate = base;
 
-            return count === 0
-                ? base
-                : `${base}_${count + 1}`;
+            while (used.has(candidate)) {
+                count++;
+                candidate = `${base}_${count}`;
+            }
+
+            counts.set(base, count);
+            used.add(candidate);
+
+            return candidate;
         });
     }
 
+    /* ==========================
+       TYPE CASTING
+    ========================== */
+
     static castValue(value) {
-        if (typeof value !== "string") return value;
-        if (value === "") return "";
-
-        if (/^null$/i.test(value)) return null;
-        if (/^undefined$/i.test(value)) return undefined;
-
-        if (/^(true|false)$/i.test(value)) {
-            return value.toLowerCase() === "true";
+        if (typeof value !== "string" || value === "") {
+            return value;
         }
 
-        if (/^-?\d+n$/i.test(value)) {
+        if (/^null$/i.test(value)) return null;
+        if (/^true$/i.test(value)) return true;
+        if (/^false$/i.test(value)) return false;
+
+        if (/^-?\d+n$/.test(value)) {
             try {
                 return BigInt(value.slice(0, -1));
             } catch {
@@ -248,49 +355,47 @@ export class CSVParser {
             }
         }
 
-        // Only cast clear ISO-style dates to avoid accidental date conversion.
-        if (
-            /^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(value)
-        ) {
-            const timestamp = Date.parse(value);
+        if (/^\d{4}-\d{2}-\d{2}T/.test(value)) {
+            const date = new Date(value);
 
-            if (!Number.isNaN(timestamp)) {
-                return new Date(timestamp);
+            if (!Number.isNaN(date.getTime())) {
+                return date;
             }
         }
 
         return value;
     }
 
-    static escapeValue(value, delimiter = ",") {
-        if (value === null || value === undefined) {
-            return "";
-        }
+    /* ==========================
+       CSV EXPORT
+    ========================== */
+
+    static escapeValue(value, delimiter = ",", options = {}) {
+        const { protectFormulas = true } = options;
+
+        if (value == null) return "";
 
         let str;
 
         if (value instanceof Date) {
             str = value.toISOString();
         } else if (typeof value === "object") {
-            try {
-                str = JSON.stringify(value);
-            } catch {
-                str = String(value);
-            }
+            str = JSON.stringify(value);
         } else {
             str = String(value);
         }
 
-        // Spreadsheet formula-injection protection.
-        if (/^[=+\-@\t\r]/.test(str)) {
-            str = `'${str}`;
+        if (
+            protectFormulas &&
+            /^[\s]*[=+\-@]/.test(str)
+        ) {
+            str = "'" + str;
         }
 
         const needsQuotes =
             str.includes(delimiter) ||
             str.includes('"') ||
-            str.includes("\n") ||
-            str.includes("\r") ||
+            /[\r\n]/.test(str) ||
             /^\s|\s$/.test(str);
 
         return needsQuotes
@@ -304,160 +409,183 @@ export class CSVParser {
             delimiter = ",",
             eol = "\r\n",
             bom = false,
-            includeHeaders = true
+            includeHeaders = true,
+            protectFormulas = true
         } = options;
 
-        if (!Array.isArray(data) || data.length === 0) {
-            return bom ? "\uFEFF" : "";
+        if (!Array.isArray(data)) {
+            throw new TypeError("CSV data must be an array");
         }
 
-        const cols = headers
+        if (!delimiter || typeof delimiter !== "string") {
+            throw new TypeError("Invalid delimiter");
+        }
+
+        const columns = headers
             ? [...headers]
-            : Array.from(
-                data.reduce((keys, row) => {
-                    if (row && typeof row === "object") {
-                        Object.keys(row).forEach(key => keys.add(key));
-                    }
-                    return keys;
-                }, new Set())
-            );
+            : Array.from(data.reduce((keys, item) => {
+                if (item && typeof item === "object") {
+                    Object.keys(item).forEach(key => keys.add(key));
+                }
+                return keys;
+            }, new Set()));
 
         const lines = [];
 
+        const escape = value =>
+            this.escapeValue(value, delimiter, { protectFormulas });
+
         if (includeHeaders) {
-            lines.push(
-                cols
-                    .map(col => this.escapeValue(col, delimiter))
-                    .join(delimiter)
-            );
+            lines.push(columns.map(escape).join(delimiter));
         }
 
-        for (const row of data) {
-            if (Array.isArray(row)) {
-                lines.push(
-                    row
-                        .map(value => this.escapeValue(value, delimiter))
-                        .join(delimiter)
-                );
-                continue;
-            }
+        for (const item of data) {
+            const values = Array.isArray(item)
+                ? item
+                : columns.map(key => item?.[key]);
 
-            lines.push(
-                cols
-                    .map(col =>
-                        this.escapeValue(row?.[col], delimiter)
-                    )
-                    .join(delimiter)
-            );
+            lines.push(values.map(escape).join(delimiter));
         }
 
         return (bom ? "\uFEFF" : "") + lines.join(eol);
     }
 
-    /**
-     * Async Generator
-     * Supports CSV strings, arrays, and async iterables.
-     */
+    /* ==========================
+       ASYNC STREAMING
+    ========================== */
+
     static async *streamRows(source, options = {}) {
         const {
             hasHeaders = true,
-            ...parseOptions
+            delimiter = ",",
+            trim = true,
+            cast = false,
+            castMap = {},
+            strict = false,
+            uniqueHeaders = true,
+            signal
         } = options;
 
         let headers = null;
+        let buffer = "";
         let rowIndex = 0;
 
-        const processRow = async function* (row) {
-            if (!headers && hasHeaders) {
-                headers = [...row];
+        const processRow = row => {
+            if (signal?.aborted) {
+                throw signal.reason ||
+                    new Error("CSV streaming aborted");
+            }
 
-                if (parseOptions.trim !== false) {
-                    headers = headers.map(header => header.trim());
+            if (hasHeaders && !headers) {
+                headers = row.map(v => trim ? v.trim() : v);
+
+                if (uniqueHeaders) {
+                    headers = this._makeHeadersUnique(headers);
                 }
 
-                headers = parseOptions.uniqueHeaders !== false
-                    ? CSVParser._makeHeadersUnique(headers)
-                    : headers;
-
-                return;
+                return null;
             }
 
             if (!headers) {
-                headers = row.map((_, index) => `Column${index + 1}`);
+                headers = row.map((_, i) => `Column${i + 1}`);
             }
 
-            const obj = Object.create(null);
+            const result = Object.create(null);
 
             headers.forEach((header, index) => {
                 let value = row[index] ?? "";
 
-                if (
-                    parseOptions.trim !== false &&
-                    typeof value === "string"
-                ) {
-                    value = value.trim();
+                if (trim) value = value.trim();
+
+                if (typeof castMap[header] === "function") {
+                    value = castMap[header](value, {
+                        rowIndex,
+                        columnIndex: index,
+                        header
+                    });
+                } else if (cast) {
+                    value = this.castValue(value);
                 }
 
-                if (typeof parseOptions.castMap?.[header] === "function") {
-                    value = parseOptions.castMap[header](value);
-                } else if (parseOptions.cast) {
-                    value = CSVParser.castValue(value);
-                }
-
-                obj[header] = value;
+                result[header] = value;
             });
 
-            yield obj;
+            rowIndex++;
+            return result;
         };
 
-        if (typeof source === "string") {
-            const rows = this._parseRows(source, {
-                delimiter: parseOptions.delimiter || ",",
-                strict: parseOptions.strict || false
+        const chunks = typeof source === "string"
+            ? [source]
+            : source;
+
+        if (!chunks?.[Symbol.asyncIterator] &&
+            !chunks?.[Symbol.iterator]) {
+            throw new TypeError("Source must be a string or iterable");
+        }
+
+        for await (const chunk of chunks) {
+            if (signal?.aborted) {
+                throw signal.reason || new Error("Aborted");
+            }
+
+            if (typeof chunk !== "string") {
+                throw new TypeError("CSV chunks must be strings");
+            }
+
+            buffer += chunk;
+
+            let start = 0;
+            let inQuotes = false;
+
+            for (let i = 0; i < buffer.length; i++) {
+                if (buffer[i] === '"') {
+                    if (inQuotes && buffer[i + 1] === '"') {
+                        i++;
+                    } else {
+                        inQuotes = !inQuotes;
+                    }
+                }
+
+                if (!inQuotes && (buffer[i] === "\n" || buffer[i] === "\r")) {
+                    const line = buffer.slice(start, i);
+
+                    if (line.trim()) {
+                        const rows = this._parseRows(line, {
+                            delimiter,
+                            strict
+                        });
+
+                        for (const row of rows) {
+                            const result = processRow(row);
+                            if (result) yield result;
+                        }
+                    }
+
+                    if (buffer[i] === "\r" && buffer[i + 1] === "\n") {
+                        i++;
+                    }
+
+                    start = i + 1;
+                }
+            }
+
+            buffer = buffer.slice(start);
+        }
+
+        if (buffer.trim()) {
+            const rows = this._parseRows(buffer, {
+                delimiter,
+                strict
             });
 
             for (const row of rows) {
-                for await (const obj of processRow(row)) {
-                    yield obj;
-                }
-                rowIndex++;
+                const result = processRow(row);
+                if (result) yield result;
             }
-
-            return;
         }
 
-        if (source?.[Symbol.asyncIterator]) {
-            for await (const row of source) {
-                const normalizedRow = Array.isArray(row)
-                    ? row
-                    : [row];
-
-                for await (const obj of processRow(normalizedRow)) {
-                    yield obj;
-                }
-                rowIndex++;
-            }
-
-            return;
+        if (strict && hasHeaders && !headers) {
+            throw new Error("CSV header row is missing");
         }
-
-        if (source?.[Symbol.iterator]) {
-            for (const row of source) {
-                const normalizedRow = Array.isArray(row)
-                    ? row
-                    : [row];
-
-                for await (const obj of processRow(normalizedRow)) {
-                    yield obj;
-                }
-                rowIndex++;
-            }
-
-            return;
-        }
-
-        throw new TypeError(
-            "streamRows source must be a CSV string, iterable, or async iterable"
-        );
     }
 }
