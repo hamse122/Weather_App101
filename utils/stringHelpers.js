@@ -41,27 +41,49 @@ export function capitalize(str = "", locale) {
 }
 
 /**
- * Convert to camelCase.
+ * Convert to camelCase (Advanced v3).
+ * Supports Unicode, acronyms, locale-aware casing,
+ * separators and mixed naming conventions.
  */
 export function toCamelCase(str = "", locale) {
     const input = toSafeString(str).trim();
     if (!input) return "";
 
-    const words = input
-        .replace(/([a-z\d])([A-Z])/g, "$1 $2")
-        .match(/[\p{L}\p{N}]+/gu) || [];
+    try {
+        const words = input
+            .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+            .replace(/([a-z\d])([A-Z])/g, "$1 $2")
+            .match(/[\p{L}\p{N}]+/gu) || [];
 
-    return words
-        .map((word, index) => {
-            const lower = locale
+        if (!words.length) return "";
+
+        const lower = word =>
+            locale
                 ? word.toLocaleLowerCase(locale)
-                : word.toLocaleLowerCase();
+                : word.toLowerCase();
 
-            return index === 0
-                ? lower
-                : capitalize(lower, locale);
-        })
-        .join("");
+        const upperFirst = word => {
+            const chars = Array.from(lower(word));
+            if (!chars.length) return "";
+
+            const first = locale
+                ? chars[0].toLocaleUpperCase(locale)
+                : chars[0].toUpperCase();
+
+            return first + chars.slice(1).join("");
+        };
+
+        return words
+            .map((word, index) =>
+                index === 0 ? lower(word) : upperFirst(word)
+            )
+            .join("");
+
+    } catch {
+        return input.replace(/[^a-zA-Z0-9]+(.)?/g, (_, char) =>
+            char ? char.toUpperCase() : ""
+        );
+    }
 }
 
 /**
