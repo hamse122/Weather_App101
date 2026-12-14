@@ -13,46 +13,130 @@ class FeatureManager {
     }
 
 /* ============================
-   Utilities
+   Utilities (v4)
 ============================ */
 
-_clone(obj) {
-    if (obj == null) return obj;
+_clone(obj, seen = new WeakMap()) {
+    if (obj === null || typeof obj !== "object") {
+        return obj;
+    }
 
-    // Modern browsers / Node.js 17+
-    if (typeof structuredClone === "function") {
+    if (typeof structuredClone === "function" && arguments.length === 1) {
         try {
             return structuredClone(obj);
         } catch {
-            // Fall through
+            // Use recursive fallback
         }
     }
 
-    // Fallback for plain JSON objects
-    try {
-        return JSON.parse(JSON.stringify(obj));
-    } catch {
-        // Last resort (shallow copy)
-        if (Array.isArray(obj)) {
-            return [...obj];
-        }
-
-        if (typeof obj === "object") {
-            return { ...obj };
-        }
-
-        return obj;
+    if (seen.has(obj)) {
+        return seen.get(obj);
     }
+
+    if (obj instanceof Date) {
+        return new Date(obj.getTime());
+    }
+
+    if (obj instanceof RegExp) {
+        return new RegExp(obj.source, obj.flags);
+    }
+
+    if (obj instanceof Map) {
+        const copy = new Map();
+        seen.set(obj, copy);
+
+        for (const [key, value] of obj) {
+            copy.set(this._clone(key, seen), this._clone(value, seen));
+        }
+
+        return copy;
+    }
+
+    if (obj instanceof Set) {
+        const copy = new Set();
+        seen.set(obj, copy);
+
+        for (const value of obj) {
+            copy.add(this._clone(value, seen));
+        }
+
+        return copy;
+    }
+
+    if (ArrayBuffer.isView(obj)) {
+        return new obj.constructor(obj);
+    }
+
+    if (obj instanceof ArrayBuffer) {
+        return obj.slice(0);
+    }
+
+    const copy = Array.isArray(obj)
+        ? []
+        : Object.create(Object.getPrototypeOf(obj));
+
+    seen.set(obj, copy);
+
+    for (const key of Reflect.ownKeys(obj)) {
+        const descriptor = Object.getOwnPropertyDescriptor(obj, key);
+
+        if (descriptor && "value" in descriptor) {
+            descriptor.value = this._clone(descriptor.value, seen);
+        }
+
+        Object.defineProperty(copy, key, descriptor);
+    }
+
+    return copy;
 }
 
 _hash(key) {
-    const input =
-        typeof key === "string"
-            ? key
-            : JSON.stringify(
-                  key,
-                  Object.keys(key || {}).sort()
-              );
+    const normalize = (value, seen = new WeakSet()) => {
+        if (value === null || typeof value !== "object") {
+            if (typeof value === "bigint") return `${value}n`;
+            if (typeof value === "undefined") return "[undefined]";
+            if (typeof value === "number" && !Number.isFinite(value)) {
+                return String(value);
+            }
+            return value;
+        }
+
+        if (seen.has(value)) {
+            throw new TypeError("Cannot hash circular structures");
+        }
+
+        seen.add(value);
+
+        let result;
+
+        if (Array.isArray(value)) {
+            result = value.map(v => normalize(v, seen));
+        } else if (value instanceof Date) {
+            result = { $date: value.toISOString() };
+        } else if (value instanceof Map) {
+            result = {
+                $map: [...value.entries()].map(([k, v]) => [
+                    normalize(k, seen),
+                    normalize(v, seen)
+                ])
+            };
+        } else if (value instanceof Set) {
+            result = { $set: [...value].map(v => normalize(v, seen)) };
+        } else {
+            result = {};
+
+            for (const key of Object.keys(value).sort()) {
+                result[key] = normalize(value[key], seen);
+            }
+        }
+
+        seen.delete(value);
+        return result;
+    };
+
+    const input = typeof key === "string"
+        ? key
+        : JSON.stringify(normalize(key));
 
     return murmurhash.v3(input);
 }
@@ -62,16 +146,26 @@ async _persist(key, value, options = {}) {
         return false;
     }
 
+    const storageKey = `${this.namespace || "default"}:${String(key)}`;
+
     try {
+        const payload = {
+            value: this._clone(value),
+            savedAt: Date.now(),
+            expiresAt: options.ttl > 0
+                ? Date.now() + options.ttl
+                : null
+        };
+
         if (value == null && typeof this.storage.delete === "function") {
-            await this.storage.delete(key);
-            return true;
+            await this.storage.delete(storageKey);
+        } else {
+            await this.storage.set(storageKey, payload);
         }
 
-        await this.storage.set(key, value, options);
         return true;
     } catch (err) {
-        this.logger?.error?.("Persist failed:", err);
+        this.logger?.error?.("[Storage] Persist failed:", err);
         return false;
     }
 }
@@ -81,11 +175,33 @@ async _load(key, defaultValue = null) {
         return defaultValue;
     }
 
+    const storageKey = `${this.namespace || "default"}:${String(key)}`;
+
     try {
-        const value = await this.storage.get(key);
-        return value ?? defaultValue;
+        const payload = await this.storage.get(storageKey);
+
+        if (payload == null) return defaultValue;
+
+        // Backward compatibility with raw stored values
+        if (
+            typeof payload !== "object" ||
+            !Object.prototype.hasOwnProperty.call(payload, "value")
+        ) {
+            return payload;
+        }
+
+        if (
+            payload.expiresAt &&
+            Date.now() >= payload.expiresAt
+        ) {
+            await this.storage.delete?.(storageKey);
+            return defaultValue;
+        }
+
+        return this._clone(payload.value);
+
     } catch (err) {
-        this.logger?.error?.("Load failed:", err);
+        this.logger?.error?.("[Storage] Load failed:", err);
         return defaultValue;
     }
 }
