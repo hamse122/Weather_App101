@@ -80,7 +80,7 @@ function ensureIndex(index, length, name = "index") {
 }
 
 /* ---------------------------------- */
-/* Core Utilities (v2)                */
+/* Core Utilities (v3)                */
 /* ---------------------------------- */
 
 export function removeDuplicates(arr, options = {}) {
@@ -91,6 +91,10 @@ export function removeDuplicates(arr, options = {}) {
         preserve = "first"
     } = options;
 
+    if (!["first", "last"].includes(preserve)) {
+        throw new Error('preserve must be "first" or "last"');
+    }
+
     if (keyFn !== null) {
         ensureFunction(keyFn, "keyFn");
         return uniqueBy(arr, keyFn, { preserve });
@@ -100,11 +104,21 @@ export function removeDuplicates(arr, options = {}) {
         return [...new Set(arr)];
     }
 
-    if (preserve === "last") {
-        return [...new Set(arr)].reverse().reverse();
+    const seen = new Set();
+    const result = [];
+
+    for (let i = arr.length - 1; i >= 0; i--) {
+        if (!(i in arr)) continue;
+
+        const value = arr[i];
+
+        if (!seen.has(value)) {
+            seen.add(value);
+            result.push(value);
+        }
     }
 
-    throw new Error('preserve must be "first" or "last"');
+    return result.reverse();
 }
 
 export function uniqueBy(arr, keyFn, options = {}) {
@@ -121,8 +135,11 @@ export function uniqueBy(arr, keyFn, options = {}) {
     const result = [];
 
     if (preserve === "first") {
-        for (const item of arr) {
-            const key = keyFn(item);
+        for (let i = 0; i < arr.length; i++) {
+            if (!(i in arr)) continue;
+
+            const item = arr[i];
+            const key = keyFn(item, i, arr);
 
             if (!seen.has(key)) {
                 seen.add(key);
@@ -133,37 +150,43 @@ export function uniqueBy(arr, keyFn, options = {}) {
         return result;
     }
 
-    const lastIndexes = new Map();
+    for (let i = arr.length - 1; i >= 0; i--) {
+        if (!(i in arr)) continue;
 
-    arr.forEach((item, index) => {
-        lastIndexes.set(keyFn(item), index);
-    });
+        const item = arr[i];
+        const key = keyFn(item, i, arr);
 
-    arr.forEach((item, index) => {
-        if (lastIndexes.get(keyFn(item)) === index) {
+        if (!seen.has(key)) {
+            seen.add(key);
             result.push(item);
         }
-    });
+    }
 
-    return result;
+    return result.reverse();
 }
 
 export function chunkArray(arr, size, options = {}) {
     ensureArray(arr);
 
     if (!Number.isSafeInteger(size) || size <= 0) {
-        throw new RangeError("Chunk size must be a positive safe integer.");
+        throw new RangeError(
+            "Chunk size must be a positive safe integer."
+        );
     }
 
     const { copy = true } = options;
     const chunks = [];
 
     for (let i = 0; i < arr.length; i += size) {
-        chunks.push(
-            copy
-                ? arr.slice(i, i + size)
-                : arr.subarray?.(i, i + size) ?? arr.slice(i, i + size)
-        );
+        const end = Math.min(i + size, arr.length);
+
+        if (copy) {
+            chunks.push(arr.slice(i, end));
+        } else if (ArrayBuffer.isView(arr) && !(arr instanceof DataView)) {
+            chunks.push(arr.subarray(i, end));
+        } else {
+            chunks.push(arr.slice(i, end));
+        }
     }
 
     return chunks;
@@ -181,30 +204,43 @@ export function flattenArray(arr, depth = Infinity) {
         );
     }
 
-    if (depth === 0) return [...arr];
+    if (depth === 0 || arr.length === 0) {
+        return arr.slice();
+    }
 
     const result = [];
     const stack = [];
 
     for (let i = arr.length - 1; i >= 0; i--) {
-        stack.push({ value: arr[i], depth });
+        if (i in arr) {
+            stack.push({
+                value: arr[i],
+                depth
+            });
+        }
     }
 
-    while (stack.length) {
+    while (stack.length > 0) {
         const current = stack.pop();
-        const { value, depth: currentDepth } = current;
 
-        if (Array.isArray(value) && currentDepth > 0) {
-            for (let i = value.length - 1; i >= 0; i--) {
-                stack.push({
-                    value: value[i],
-                    depth: currentDepth === Infinity
-                        ? Infinity
-                        : currentDepth - 1
-                });
+        if (
+            Array.isArray(current.value) &&
+            current.depth > 0
+        ) {
+            const nextDepth = current.depth === Infinity
+                ? Infinity
+                : current.depth - 1;
+
+            for (let i = current.value.length - 1; i >= 0; i--) {
+                if (i in current.value) {
+                    stack.push({
+                        value: current.value[i],
+                        depth: nextDepth
+                    });
+                }
             }
         } else {
-            result.push(value);
+            result.push(current.value);
         }
     }
 
