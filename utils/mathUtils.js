@@ -48,76 +48,116 @@ class MathUtils {
         }
     }
 
-    /* ==================================================
-       BASIC
-    ================================================== */
+/* ==================================================
+   BASIC UTILITIES (v3)
+================================================== */
 
-    static clamp(value, min, max) {
-        this.assertNumber(value);
-        this.assertNumber(min, "min");
-        this.assertNumber(max, "max");
+static clamp(value, min, max) {
+    this.assertNumber(value, "value");
+    this.assertNumber(min, "min");
+    this.assertNumber(max, "max");
 
-        if (min > max) {
-            throw new RangeError("min cannot be greater than max");
-        }
-
-        return Math.min(Math.max(value, min), max);
+    if (min > max) {
+        throw new RangeError("min cannot be greater than max");
     }
 
-    static lerp(a, b, t) {
-        this.assertNumber(a, "a");
-        this.assertNumber(b, "b");
-        this.assertNumber(t, "t");
+    return value < min ? min : value > max ? max : value;
+}
 
-        return a + (b - a) * this.clamp(t, 0, 1);
+static lerp(a, b, t) {
+    this.assertNumber(a, "a");
+    this.assertNumber(b, "b");
+    this.assertNumber(t, "t");
+
+    return a + (b - a) * t;
+}
+
+static inverseLerp(a, b, value) {
+    this.assertNumber(a, "a");
+    this.assertNumber(b, "b");
+    this.assertNumber(value, "value");
+
+    if (a === b) {
+        throw new RangeError("Input range cannot have zero length");
     }
 
-    static mapRange(value, inMin, inMax, outMin, outMax) {
-        [
-            ["value", value],
-            ["inMin", inMin],
-            ["inMax", inMax],
-            ["outMin", outMin],
-            ["outMax", outMax]
-        ].forEach(([name, value]) => this.assertNumber(value, name));
+    return (value - a) / (b - a);
+}
 
-        if (inMax === inMin) {
-            throw new RangeError("Input range cannot have zero length");
-        }
+static mapRange(value, inMin, inMax, outMin, outMax, clampResult = false) {
+    const values = [
+        ["value", value],
+        ["inMin", inMin],
+        ["inMax", inMax],
+        ["outMin", outMin],
+        ["outMax", outMax]
+    ];
 
-        return outMin +
-            ((value - inMin) * (outMax - outMin)) /
-            (inMax - inMin);
+    for (const [name, number] of values) {
+        this.assertNumber(number, name);
     }
 
-    static round(value, decimals = 0) {
-        this.assertNumber(value);
-        this.assertInteger(decimals, "decimals");
-
-        if (decimals < 0) {
-            throw new RangeError("decimals cannot be negative");
-        }
-
-        const factor = 10 ** decimals;
-        return Math.round((value + Number.EPSILON) * factor) / factor;
+    if (inMin === inMax) {
+        throw new RangeError("Input range cannot have zero length");
     }
 
-    static floor(value, decimals = 0) {
-        this.assertNumber(value);
-        this.assertInteger(decimals, "decimals");
+    let result =
+        outMin + ((value - inMin) / (inMax - inMin)) * (outMax - outMin);
 
-        const factor = 10 ** decimals;
-        return Math.floor(value * factor) / factor;
+    if (!Number.isFinite(result)) {
+        throw new RangeError("Mapped result exceeds numeric limits");
     }
 
-    static ceil(value, decimals = 0) {
-        this.assertNumber(value);
-        this.assertInteger(decimals, "decimals");
-
-        const factor = 10 ** decimals;
-        return Math.ceil(value * factor) / factor;
+    if (clampResult) {
+        result = this.clamp(
+            result,
+            Math.min(outMin, outMax),
+            Math.max(outMin, outMax)
+        );
     }
 
+    return result;
+}
+
+static round(value, decimals = 0) {
+    this.assertNumber(value, "value");
+    this.assertInteger(decimals, "decimals");
+
+    if (decimals < 0 || decimals > 100) {
+        throw new RangeError("decimals must be between 0 and 100");
+    }
+
+    if (!Number.isFinite(value)) return value;
+
+    const factor = 10 ** decimals;
+    const result = Math.round((value + Number.EPSILON) * factor) / factor;
+
+    return result;
+}
+
+static floor(value, decimals = 0) {
+    this.assertNumber(value, "value");
+    this.assertInteger(decimals, "decimals");
+
+    if (decimals < 0 || decimals > 100) {
+        throw new RangeError("decimals must be between 0 and 100");
+    }
+
+    const factor = 10 ** decimals;
+    return Math.floor(value * factor) / factor;
+}
+
+static ceil(value, decimals = 0) {
+    this.assertNumber(value, "value");
+    this.assertInteger(decimals, "decimals");
+
+    if (decimals < 0 || decimals > 100) {
+        throw new RangeError("decimals must be between 0 and 100");
+    }
+
+    const factor = 10 ** decimals;
+    return Math.ceil(value * factor) / factor;
+}
     /* ==================================================
        FACTORIAL
     ================================================== */
