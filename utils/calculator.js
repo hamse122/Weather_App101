@@ -16,6 +16,7 @@ export function sum(numbers) {
   return numbers.reduce((acc, num) => acc + Number(num || 0), 0);
 }
 
+
 /**
  * Calculate the average of an array of numbers
  */
