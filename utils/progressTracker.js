@@ -224,25 +224,66 @@ getInfo() {
     });
 }
 
-    /* -------------------- Milestones -------------------- */
+/* -------------------- Milestones (v2) -------------------- */
 
-    addMilestone(value, callback) {
-        if (value <= 0 || value > this.total) return;
-        this.milestones.set(value, callback);
+addMilestone(value, callback, options = {}) {
+    if (!Number.isFinite(value) || value <= 0 || value > this.total) {
+        throw new RangeError("Milestone must be within the valid total range");
     }
 
-    checkMilestones() {
-        for (const [value, callback] of this.milestones) {
-            if (this.current >= value) {
-                try {
-                    callback(this.getInfo());
-                } catch (e) {
-                    console.error("Milestone error:", e);
-                }
+    if (typeof callback !== "function") {
+        throw new TypeError("Milestone callback must be a function");
+    }
+
+    if (this.milestones.has(value)) {
+        throw new Error(`Milestone ${value} already exists`);
+    }
+
+    this.milestones.set(value, {
+        callback,
+        once: options.once !== false,
+        priority: options.priority ?? 0,
+        triggered: false,
+        metadata: options.metadata ?? null
+    });
+
+    // Execute higher-priority milestones first
+    this.milestones = new Map(
+        [...this.milestones.entries()]
+            .sort((a, b) => b[1].priority - a[1].priority)
+    );
+
+    return this;
+}
+
+async checkMilestones() {
+    const info = this.getInfo();
+    const triggered = [];
+
+    for (const [value, milestone] of this.milestones) {
+        if (this.current < value || milestone.triggered) continue;
+
+        milestone.triggered = true;
+        triggered.push(value);
+
+        try {
+            await milestone.callback(info, {
+                value,
+                metadata: milestone.metadata
+            });
+        } catch (error) {
+            console.error(`[Milestone ${value}]`, error);
+        } finally {
+            if (milestone.once) {
                 this.milestones.delete(value);
+            } else {
+                milestone.triggered = false;
             }
         }
     }
+
+    return triggered;
+}
 
     /* -------------------- Async Completion -------------------- */
 
