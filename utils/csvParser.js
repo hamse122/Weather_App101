@@ -172,102 +172,134 @@ export class CSVParser {
         };
     }
 
-    /* ==========================
-       CORE CSV STATE MACHINE
-    ========================== */
+/* ==========================
+   CORE CSV STATE MACHINE
+========================== */
 
-    static _parseRows(text, {
-        delimiter = ",",
-        strict = false,
-        maxFieldLength = Infinity
-    } = {}) {
+static _parseRows(text, {
+    delimiter = ",",
+    strict = false,
+    maxFieldLength = Infinity,
+    maxRows = Infinity,
+    maxColumns = Infinity,
+    skipEmptyLines = false,
+    trimFields = false
+} = {}) {
 
-        const rows = [];
-        let row = [];
-        let field = "";
+    if (typeof text !== "string") {
+        throw new TypeError("CSV input must be a string");
+    }
 
-        let inQuotes = false;
-        let afterQuote = false;
+    if (typeof delimiter !== "string" || !delimiter.length) {
+        throw new TypeError("Delimiter must be a non-empty string");
+    }
 
-        const pushField = () => {
-            if (field.length > maxFieldLength) {
-                throw new Error("Maximum field length exceeded");
+    if (delimiter.includes('"') || /[\r\n]/.test(delimiter)) {
+        throw new Error("Invalid CSV delimiter");
+    }
+
+    if (maxFieldLength < 0 || maxRows < 0 || maxColumns < 0) {
+        throw new RangeError("CSV limits cannot be negative");
+    }
+
+    // Remove UTF-8 BOM
+    if (text.charCodeAt(0) === 0xFEFF) {
+        text = text.slice(1);
+    }
+
+    const rows = [];
+
+    let row = [];
+    let field = "";
+
+    let inQuotes = false;
+    let afterQuote = false;
+
+    let line = 1;
+    let column = 1;
+    let rowStartLine = 1;
+
+    const fail = message => {
+        throw new Error(
+            `CSV parsing error at line ${line}, column ${column}: ${message}`
+        );
+    };
+
+    const pushField = () => {
+        if (field.length > maxFieldLength) {
+            fail("Maximum field length exceeded");
+        }
+
+        row.push(trimFields ? field.trim() : field);
+
+        if (row.length > maxColumns) {
+            fail("Maximum column count exceeded");
+        }
+
+        field = "";
+        afterQuote = false;
+    };
+
+    const pushRow = () => {
+        pushField();
+
+        const empty = row.every(value => value === "");
+
+        if (!skipEmptyLines || !empty) {
+            if (rows.length >= maxRows) {
+                fail("Maximum row count exceeded");
             }
 
-            row.push(field);
-            field = "";
-            afterQuote = false;
-        };
-
-        const pushRow = () => {
-            pushField();
             rows.push(row);
-            row = [];
-        };
+        }
 
-        for (let i = 0; i < text.length; i++) {
-            const char = text[i];
+        row = [];
+        rowStartLine = line + 1;
+    };
 
-            if (inQuotes) {
-                if (char === '"') {
-                    if (text[i + 1] === '"') {
-                        field += '"';
-                        i++;
-                    } else {
-                        inQuotes = false;
-                        afterQuote = true;
-                    }
-                } else {
-                    field += char;
-                }
+    const append = char => {
+        field += char;
 
-                continue;
-            }
+        if (field.length > maxFieldLength) {
+            fail("Maximum field length exceeded");
+        }
+    };
 
-            if (afterQuote) {
-                if (text.startsWith(delimiter, i)) {
-                    pushField();
-                    i += delimiter.length - 1;
-                    continue;
-                }
+    for (let i = 0; i < text.length; i++) {
+        const char = text[i];
 
-                if (char === "\r" || char === "\n") {
-                    pushRow();
-
-                    if (char === "\r" && text[i + 1] === "\n") {
-                        i++;
-                    }
-
-                    continue;
-                }
-
-                if (/\s/.test(char) && !strict) {
-                    continue;
-                }
-
-                if (strict) {
-                    throw new Error(
-                        `Unexpected character after closing quote at ${i}`
-                    );
-                }
-
-                field += char;
-                afterQuote = false;
-                continue;
-            }
-
+        if (inQuotes) {
             if (char === '"') {
-                if (field.length > 0 && strict) {
-                    throw new Error(`Unexpected quote at position ${i}`);
+                if (text[i + 1] === '"') {
+                    append('"');
+                    i++;
+                    column += 2;
+                    continue;
                 }
 
-                inQuotes = true;
+                inQuotes = false;
+                afterQuote = true;
+                column++;
                 continue;
             }
 
+            append(char);
+
+            if (char === "\n") {
+                line++;
+                column = 1;
+            } else {
+                column++;
+            }
+
+            continue;
+        }
+
+        if (afterQuote) {
             if (text.startsWith(delimiter, i)) {
                 pushField();
                 i += delimiter.length - 1;
+                column += delimiter.length;
                 continue;
             }
 
@@ -278,26 +310,75 @@ export class CSVParser {
                     i++;
                 }
 
+                line++;
+                column = 1;
                 continue;
             }
 
-            field += char;
-
-            if (field.length > maxFieldLength) {
-                throw new Error("Maximum field length exceeded");
+            if (!strict && /\s/.test(char)) {
+                column++;
+                continue;
             }
+
+            if (strict) {
+                fail("Unexpected character after closing quote");
+            }
+
+            afterQuote = false;
+            append(char);
+            column++;
+            continue;
         }
 
-        if (inQuotes && strict) {
-            throw new Error("Unclosed quoted CSV field");
+        if (char === '"') {
+            if (field.length > 0) {
+                if (strict) {
+                    fail("Unexpected quote inside unquoted field");
+                }
+
+                append(char);
+                column++;
+                continue;
+            }
+
+            inQuotes = true;
+            column++;
+            continue;
         }
 
-        if (field.length || row.length || afterQuote) {
+        if (text.startsWith(delimiter, i)) {
+            pushField();
+            i += delimiter.length - 1;
+            column += delimiter.length;
+            continue;
+        }
+
+        if (char === "\r" || char === "\n") {
             pushRow();
+
+            if (char === "\r" && text[i + 1] === "\n") {
+                i++;
+            }
+
+            line++;
+            column = 1;
+            continue;
         }
 
-        return rows;
+        append(char);
+        column++;
     }
+
+    if (inQuotes && strict) {
+        fail("Unclosed quoted CSV field");
+    }
+
+    if (field.length || row.length || afterQuote || inQuotes) {
+        pushRow();
+    }
+
+    return rows;
+}
 
     /* ==========================
        HEADER UTILITIES
