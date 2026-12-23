@@ -110,29 +110,68 @@ static formatCurrency(amount, options = {}) {
         return formatter.format(dateObj);
     }
 
-    /* -------------------- Relative Time -------------------- */
-    static formatRelativeTime(date, locale = 'en-US') {
-        const now = Date.now();
-        const diff = (new Date(date).getTime() - now) / 1000;
+/* -------------------- Relative Time (Advanced) -------------------- */
 
-        const units = [
-            { unit: 'year', value: 31536000 },
-            { unit: 'month', value: 2592000 },
-            { unit: 'day', value: 86400 },
-            { unit: 'hour', value: 3600 },
-            { unit: 'minute', value: 60 },
-            { unit: 'second', value: 1 }
-        ];
+static formatRelativeTime(
+    date,
+    locale = "en-US",
+    options = {}
+) {
+    const {
+        numeric = "auto",
+        style = "long",
+        now = Date.now(),
+        smallestUnit = "second"
+    } = options;
 
-        for (const { unit, value } of units) {
-            if (Math.abs(diff) >= value) {
-                const formatter = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' });
-                return formatter.format(Math.round(diff / value), unit);
-            }
-        }
+    const timestamp = date instanceof Date
+        ? date.getTime()
+        : typeof date === "number"
+            ? date
+            : Date.parse(date);
 
-        return 'now';
+    if (!Number.isFinite(timestamp)) {
+        throw new TypeError("Invalid date provided");
     }
+
+    const diff = (timestamp - now) / 1000;
+
+    const units = [
+        { unit: "year", seconds: 31536000 },
+        { unit: "month", seconds: 2592000 },
+        { unit: "week", seconds: 604800 },
+        { unit: "day", seconds: 86400 },
+        { unit: "hour", seconds: 3600 },
+        { unit: "minute", seconds: 60 },
+        { unit: "second", seconds: 1 }
+    ];
+
+    const formatter = new Intl.RelativeTimeFormat(locale, {
+        numeric,
+        style
+    });
+
+    const minIndex = units.findIndex(
+        item => item.unit === smallestUnit
+    );
+
+    if (minIndex === -1) {
+        throw new RangeError("Invalid smallestUnit");
+    }
+
+    for (let i = 0; i <= minIndex; i++) {
+        const { unit, seconds } = units[i];
+
+        if (Math.abs(diff) >= seconds || i === minIndex) {
+            return formatter.format(
+                Math.round(diff / seconds),
+                unit
+            );
+        }
+    }
+
+    return formatter.format(0, "second");
+}
 
     /* -------------------- Numbers -------------------- */
     static formatNumber(value, options = {}) {
