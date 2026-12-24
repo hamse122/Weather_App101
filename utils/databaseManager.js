@@ -431,50 +431,161 @@ async query(fn, config = {}) {
         await release();
     }
 }
-    /* ---------------------------------- */
-    /* Query Builder (Safe)               */
-    /* ---------------------------------- */
+/* ---------------------------------- */
+/* Query Builder (Advanced & Safe)    */
+/* ---------------------------------- */
 
-    createQueryBuilder() {
-        const clauses = [];
-        const bindings = [];
+createQueryBuilder() {
+    const clauses = [];
+    const bindings = [];
+    const identifierPattern = /^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*$/;
 
-        return {
-            select(fields = '*') {
-                clauses.push(`SELECT ${Array.isArray(fields) ? fields.join(', ') : fields}`);
-                return this;
-            },
-            from(table) {
-                clauses.push(`FROM ${table}`);
-                return this;
-            },
-            where(condition, params = []) {
-                clauses.push(`WHERE ${condition}`);
-                bindings.push(...params);
-                return this;
-            },
-            orderBy(field, dir = 'ASC') {
-                clauses.push(`ORDER BY ${field} ${dir.toUpperCase()}`);
-                return this;
-            },
-            limit(n) {
-                clauses.push(`LIMIT ?`);
-                bindings.push(n);
-                return this;
-            },
-            offset(n) {
-                clauses.push(`OFFSET ?`);
-                bindings.push(n);
-                return this;
-            },
-            build() {
-                return {
-                    sql: clauses.join(' '),
-                    params: bindings
-                };
+    const validateIdentifier = (value) => {
+        if (typeof value !== "string" || !identifierPattern.test(value)) {
+            throw new TypeError(`Invalid SQL identifier: ${value}`);
+        }
+        return value;
+    };
+
+    const validateDirection = (dir) => {
+        const direction = String(dir).toUpperCase();
+
+        if (!["ASC", "DESC"].includes(direction)) {
+            throw new TypeError("ORDER BY direction must be ASC or DESC");
+        }
+
+        return direction;
+    };
+
+    const builder = {
+        select(fields = "*") {
+            const columns = Array.isArray(fields) ? fields : [fields];
+
+            if (columns.length === 0) {
+                throw new Error("SELECT requires at least one field");
             }
-        };
-    }
+
+            const selected = columns.map(field =>
+                field === "*" ? "*" : validateIdentifier(field)
+            );
+
+            clauses.push(`SELECT ${selected.join(", ")}`);
+            return this;
+        },
+
+        from(table) {
+            clauses.push(`FROM ${validateIdentifier(table)}`);
+            return this;
+        },
+
+        where(condition, params = []) {
+            if (typeof condition !== "string" || !condition.trim()) {
+                throw new TypeError("Invalid WHERE condition");
+            }
+
+            if (!Array.isArray(params)) {
+                throw new TypeError("WHERE parameters must be an array");
+            }
+
+            clauses.push(
+                `${clauses.some(c => c.startsWith("WHERE") || c.startsWith("AND") || c.startsWith("OR")) ? "AND" : "WHERE"} (${condition})`
+            );
+
+            bindings.push(...params);
+            return this;
+        },
+
+        orWhere(condition, params = []) {
+            if (typeof condition !== "string" || !condition.trim()) {
+                throw new TypeError("Invalid OR condition");
+            }
+
+            clauses.push(`OR (${condition})`);
+            bindings.push(...params);
+            return this;
+        },
+
+        join(table, condition, type = "INNER") {
+            const joinType = String(type).toUpperCase();
+
+            if (!["INNER", "LEFT", "RIGHT", "FULL"].includes(joinType)) {
+                throw new Error("Invalid JOIN type");
+            }
+
+            if (typeof condition !== "string" || !condition.trim()) {
+                throw new Error("Invalid JOIN condition");
+            }
+
+            clauses.push(
+                `${joinType} JOIN ${validateIdentifier(table)} ON ${condition}`
+            );
+
+            return this;
+        },
+
+        orderBy(field, dir = "ASC") {
+            clauses.push(
+                `ORDER BY ${validateIdentifier(field)} ${validateDirection(dir)}`
+            );
+            return this;
+        },
+
+        groupBy(fields) {
+            const columns = Array.isArray(fields) ? fields : [fields];
+
+            clauses.push(
+                `GROUP BY ${columns.map(validateIdentifier).join(", ")}`
+            );
+
+            return this;
+        },
+
+        having(condition, params = []) {
+            if (typeof condition !== "string" || !condition.trim()) {
+                throw new Error("Invalid HAVING condition");
+            }
+
+            clauses.push(`HAVING ${condition}`);
+            bindings.push(...params);
+            return this;
+        },
+
+        limit(n) {
+            if (!Number.isSafeInteger(n) || n < 0) {
+                throw new RangeError("LIMIT must be a non-negative integer");
+            }
+
+            clauses.push("LIMIT ?");
+            bindings.push(n);
+            return this;
+        },
+
+        offset(n) {
+            if (!Number.isSafeInteger(n) || n < 0) {
+                throw new RangeError("OFFSET must be a non-negative integer");
+            }
+
+            clauses.push("OFFSET ?");
+            bindings.push(n);
+            return this;
+        },
+
+        build() {
+            return {
+                sql: clauses.join(" "),
+                params: [...bindings]
+            };
+        },
+
+        reset() {
+            clauses.length = 0;
+            bindings.length = 0;
+            return this;
+        }
+    };
+
+    return builder;
+}
     
 
     /* ---------------------------------- */
