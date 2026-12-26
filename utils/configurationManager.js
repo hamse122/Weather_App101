@@ -53,16 +53,32 @@ export class ConfigurationManager {
             });
     }
 /* ============================================================
-   STORAGE (v2)
+   STORAGE (v3 - Production Ready)
 ============================================================ */
 
 resolveStorage(storage) {
     if (storage !== undefined) {
+        if (storage === null) return null;
+
+        const valid =
+            (
+                typeof storage.getItem === "function" &&
+                typeof storage.setItem === "function"
+            ) ||
+            (
+                typeof storage.get === "function" &&
+                typeof storage.set === "function"
+            );
+
+        if (!valid) {
+            throw new TypeError("Invalid storage adapter");
+        }
+
         return storage;
     }
 
-    if (typeof globalThis !== "undefined") {
-        try {
+    try {
+        if (typeof globalThis !== "undefined") {
             const candidate = globalThis.localStorage;
 
             if (
@@ -72,9 +88,9 @@ resolveStorage(storage) {
             ) {
                 return candidate;
             }
-        } catch {
-            // Storage may be blocked or unavailable
         }
+    } catch (error) {
+        this.onError?.(error);
     }
 
     return null;
@@ -83,27 +99,36 @@ resolveStorage(storage) {
 async persist() {
     if (!this.autoSave || !this.storage) return false;
 
-    let data;
-
     try {
-        data = JSON.stringify(this.config);
+        const serialized = JSON.stringify(this.config);
 
-        if (data === undefined) {
+        if (serialized === undefined) {
             throw new TypeError("Configuration is not serializable");
         }
 
+        const payload = JSON.stringify({
+            version: this.storageVersion ?? 1,
+            timestamp: Date.now(),
+            data: JSON.parse(serialized)
+        });
+
         if (typeof this.storage.setItem === "function") {
-            await this.storage.setItem(this.storageKey, data);
+            await this.storage.setItem(this.storageKey, payload);
         } else if (typeof this.storage.set === "function") {
-            await this.storage.set(this.storageKey, data);
+            await this.storage.set(this.storageKey, payload);
         } else {
-            throw new TypeError("Invalid storage adapter: missing set method");
+            throw new TypeError("Storage adapter does not support set");
         }
+
+        this.onPersist?.({
+            key: this.storageKey,
+            timestamp: Date.now()
+        });
 
         return true;
 
     } catch (error) {
-        this.onError(error);
+        this.onError?.(error);
         return false;
     }
 }
@@ -119,7 +144,7 @@ async loadFromStorage(options = {}) {
         } else if (typeof this.storage.get === "function") {
             raw = await this.storage.get(this.storageKey);
         } else {
-            throw new TypeError("Invalid storage adapter: missing get method");
+            throw new TypeError("Storage adapter does not support get");
         }
 
         if (raw == null || raw === "") return this;
@@ -136,12 +161,50 @@ async loadFromStorage(options = {}) {
             throw new TypeError("Invalid stored configuration");
         }
 
-        await this.load(parsed, options);
+        // Support both versioned and legacy configurations
+        const isVersioned =
+            Object.prototype.hasOwnProperty.call(parsed, "data") &&
+            Object.prototype.hasOwnProperty.call(parsed, "version");
+
+        const config = isVersioned ? parsed.data : parsed;
+
+        if (
+            !config ||
+            typeof config !== "object" ||
+            Array.isArray(config)
+        ) {
+            throw new TypeError("Invalid configuration payload");
+        }
+
+        if (
+            isVersioned &&
+            parsed.version !== (this.storageVersion ?? 1)
+        ) {
+            if (typeof options.migrate === "function") {
+                const migrated = await options.migrate(
+                    config,
+                    parsed.version
+                );
+
+                await this.load(migrated, options);
+            } else {
+                throw new Error(
+                    `Unsupported storage version: ${parsed.version}`
+                );
+            }
+        } else {
+            await this.load(config, options);
+        }
+
+        this.onLoad?.({
+            key: this.storageKey,
+            version: parsed.version ?? 0
+        });
 
         return this;
 
     } catch (error) {
-        this.onError(error);
+        this.onError?.(error);
         return this;
     }
 }
@@ -155,17 +218,21 @@ async clearStorage() {
         } else if (typeof this.storage.delete === "function") {
             await this.storage.delete(this.storageKey);
         } else {
-            throw new TypeError("Invalid storage adapter: missing delete method");
+            throw new TypeError("Storage adapter does not support delete");
         }
+
+        this.onClear?.({
+            key: this.storageKey,
+            timestamp: Date.now()
+        });
 
         return true;
 
     } catch (error) {
-        this.onError(error);
+        this.onError?.(error);
         return false;
     }
 }
-
     /* ============================================================
        HELPERS
     ============================================================ */
