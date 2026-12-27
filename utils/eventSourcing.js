@@ -144,29 +144,70 @@ async getEvents(aggregateId, fromVersion = 1, options = {}) {
 getAggregateVersion(aggregateId) {
     return this._getStream(aggregateId).length;
 }
-/* ---------------- SNAPSHOTS (v2) ---------------- */
+/* ---------------- SNAPSHOTS (v3) ---------------- */
 
 saveSnapshot(aggregateId, version, state, metadata = {}) {
-    if (!aggregateId) {
-        throw new Error("aggregateId is required");
+    if (typeof aggregateId !== "string" || !aggregateId.trim()) {
+        throw new TypeError("A valid aggregateId is required");
     }
 
-    if (!Number.isInteger(version) || version < 0) {
-        throw new Error("Snapshot version must be a non-negative integer");
+    if (!Number.isSafeInteger(version) || version < 0) {
+        throw new TypeError("Snapshot version must be a non-negative safe integer");
     }
 
-    const clone =
-        typeof structuredClone === "function"
-            ? structuredClone(state)
-            : JSON.parse(JSON.stringify(state));
+    if (state === undefined) {
+        throw new TypeError("Snapshot state cannot be undefined");
+    }
 
-    const snapshot = Object.freeze({
+    if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+        throw new TypeError("Metadata must be an object");
+    }
+
+    const clone = value => {
+        if (typeof structuredClone === "function") {
+            return structuredClone(value);
+        }
+
+        return JSON.parse(JSON.stringify(value));
+    };
+
+    const deepFreeze = (obj, seen = new WeakSet()) => {
+        if (!obj || typeof obj !== "object" || seen.has(obj)) {
+            return obj;
+        }
+
+        seen.add(obj);
+
+        if (obj instanceof Map || obj instanceof Set) {
+            for (const value of obj instanceof Map
+                ? [...obj.entries()].flat()
+                : obj.values()) {
+                deepFreeze(value, seen);
+            }
+        } else {
+            for (const key of Reflect.ownKeys(obj)) {
+                deepFreeze(obj[key], seen);
+            }
+        }
+
+        return Object.freeze(obj);
+    };
+
+    const existing = this.snapshots.get(aggregateId);
+
+    if (existing && version < existing.version) {
+        throw new Error("Cannot save an older snapshot version");
+    }
+
+    const snapshot = {
         aggregateId,
         version,
-        state: clone,
+        state: deepFreeze(clone(state)),
         timestamp: this.clock(),
-        metadata: { ...metadata }
-    });
+        metadata: deepFreeze(clone(metadata))
+    };
+
+    Object.freeze(snapshot);
 
     this.snapshots.set(aggregateId, snapshot);
 
@@ -175,19 +216,31 @@ saveSnapshot(aggregateId, version, state, metadata = {}) {
 
 getSnapshot(aggregateId, { clone = true } = {}) {
     const snapshot = this.snapshots.get(aggregateId);
+
     if (!snapshot) return null;
+
+    if (clone !== true && clone !== false) {
+        throw new TypeError("clone must be a boolean");
+    }
 
     if (!clone) {
         return snapshot;
     }
 
+    const copy = value => {
+        if (typeof structuredClone === "function") {
+            return structuredClone(value);
+        }
+
+        return JSON.parse(JSON.stringify(value));
+    };
+
     return {
-        ...snapshot,
-        state:
-            typeof structuredClone === "function"
-                ? structuredClone(snapshot.state)
-                : JSON.parse(JSON.stringify(snapshot.state)),
-        metadata: { ...snapshot.metadata }
+        aggregateId: snapshot.aggregateId,
+        version: snapshot.version,
+        state: copy(snapshot.state),
+        timestamp: snapshot.timestamp,
+        metadata: copy(snapshot.metadata)
     };
 }
     /* ---------------- PROJECTIONS ---------------- */
