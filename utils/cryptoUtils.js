@@ -73,43 +73,90 @@ static getCrypto() {
     );
 }
 
-    /* ---------------------------------------------------
-     * BASE64 / BASE64 URL
-     * --------------------------------------------------- */
+/* ---------------------------------------------------
+ * BASE64 / BASE64 URL (UPGRADED)
+ * --------------------------------------------------- */
 
-    static base64Encode(str) {
-        if (typeof str !== "string") throw new Error("Input must be a string");
+static base64Encode(str) {
+    if (typeof str !== "string") {
+        throw new TypeError("Input must be a string");
+    }
+
+    const bytes = new TextEncoder().encode(str);
+
+    if (this.isBrowser()) {
+        let binary = "";
+
+        for (const byte of bytes) {
+            binary += String.fromCharCode(byte);
+        }
+
+        return btoa(binary);
+    }
+
+    return Buffer.from(bytes).toString("base64");
+}
+
+static base64Decode(str) {
+    if (typeof str !== "string") {
+        throw new TypeError("Input must be a string");
+    }
+
+    if (
+        str.length % 4 !== 0 ||
+        !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(str)
+    ) {
+        throw new Error("Invalid Base64 format");
+    }
+
+    try {
+        let bytes;
 
         if (this.isBrowser()) {
-            return btoa(unescape(encodeURIComponent(str)));
+            const binary = atob(str);
+            bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+        } else {
+            bytes = Buffer.from(str, "base64");
+
+            if (bytes.toString("base64") !== str) {
+                throw new Error("Invalid Base64 encoding");
+            }
         }
-        return Buffer.from(str, "utf8").toString("base64");
+
+        return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+
+    } catch (err) {
+        throw new Error(`Base64 decoding failed: ${err.message}`);
+    }
+}
+
+static base64UrlEncode(str) {
+    return this.base64Encode(str)
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, "");
+}
+
+static base64UrlDecode(str) {
+    if (typeof str !== "string") {
+        throw new TypeError("Input must be a string");
     }
 
-    static base64Decode(str) {
-        if (typeof str !== "string") throw new Error("Input must be a string");
-        if (!/^[A-Za-z0-9+/]*={0,2}$/.test(str)) throw new Error("Invalid base64");
-
-        if (this.isBrowser()) {
-            return decodeURIComponent(escape(atob(str)));
-        }
-        return Buffer.from(str, "base64").toString("utf8");
+    if (!/^[A-Za-z0-9_-]*$/.test(str)) {
+        throw new Error("Invalid Base64 URL format");
     }
 
-    static base64UrlEncode(str) {
-        return this.base64Encode(str)
-            .replace(/\+/g, "-")
-            .replace(/\//g, "_")
-            .replace(/=/g, "");
+    if (str.length % 4 === 1) {
+        throw new Error("Invalid Base64 URL length");
     }
 
-    static base64UrlDecode(str) {
-        let b64 = str.replace(/-/g, "+").replace(/_/g, "/");
-        while (b64.length % 4) b64 += "=";
-        return this.base64Decode(b64);
-    }
+    const base64 = str
+        .replace(/-/g, "+")
+        .replace(/_/g, "/")
+        .padEnd(Math.ceil(str.length / 4) * 4, "=");
 
-
+    return this.base64Decode(base64);
+}
     /* ---------------------------------------------------
      * RANDOM GENERATORS
      * --------------------------------------------------- */
