@@ -96,39 +96,65 @@ export class Encryption {
         return bytes;
     }
 
-    // =========================
-    // Validation
-    // =========================
+// =========================
+// Validation (v3)
+// =========================
 
-    static validateIterations(iterations) {
-        if (
-            !Number.isInteger(iterations) ||
-            iterations < this.MIN_ITERATIONS ||
-            iterations > this.MAX_ITERATIONS
-        ) {
-            throw new Error("Invalid PBKDF2 iteration count");
-        }
-
-        return iterations;
+static validateIterations(iterations) {
+    if (
+        !Number.isSafeInteger(iterations) ||
+        iterations < this.MIN_ITERATIONS ||
+        iterations > this.MAX_ITERATIONS
+    ) {
+        throw new RangeError(
+            `PBKDF2 iterations must be an integer between ${this.MIN_ITERATIONS} and ${this.MAX_ITERATIONS}`
+        );
     }
 
-    static validatePayload(data) {
-        if (!(data instanceof Uint8Array)) {
-            throw new TypeError("Invalid encryption payload");
-        }
+    return iterations;
+}
 
-        const minimum =
-            1 +
-            1 +
-            4 +
-            this.SALT_LENGTH +
-            this.IV_LENGTH +
-            this.TAG_LENGTH;
-
-        if (data.length < minimum) {
-            throw new Error("Invalid or corrupted encryption payload");
-        }
+static validatePayload(data) {
+    if (!(data instanceof Uint8Array)) {
+        throw new TypeError(
+            "Invalid encryption payload: expected Uint8Array"
+        );
     }
+
+    const minimumLength =
+        1 +                  // Version
+        1 +                  // Algorithm identifier
+        4 +                  // Iteration count
+        this.SALT_LENGTH +
+        this.IV_LENGTH +
+        this.TAG_LENGTH;
+
+    if (data.length < minimumLength) {
+        throw new RangeError(
+            "Invalid or corrupted encryption payload: insufficient length"
+        );
+    }
+
+    // Reject unsupported payload versions
+    const version = data[0];
+
+    if (version !== this.PAYLOAD_VERSION) {
+        throw new Error(
+            `Unsupported encryption payload version: ${version}`
+        );
+    }
+
+    // Validate iteration count encoded in payload
+    const iterations = new DataView(
+        data.buffer,
+        data.byteOffset,
+        data.byteLength
+    ).getUint32(2, false);
+
+    this.validateIterations(iterations);
+
+    return true;
+}
 
     // =========================
     // Key Derivation
