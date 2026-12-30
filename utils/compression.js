@@ -205,33 +205,100 @@ static decompressJSON(data, { isRLE = false, maxLength = 10_000_000 } = {}) {
     }
 }
 
-    /* -------------------------------------------------------
-       BASE64 (Transport Safe)
-    -------------------------------------------------------- */
+ /* -------------------------------------------------------
+   BASE64 (Transport Safe) - Upgraded
+-------------------------------------------------------- */
 
-    static toBase64(uint8) {
-        if (this.isNode) {
-            return Buffer.from(uint8).toString("base64");
-        }
+static toBase64(uint8, { urlSafe = false, padding = true } = {}) {
+    if (!(uint8 instanceof Uint8Array)) {
+        throw new TypeError("Input must be a Uint8Array");
+    }
+
+    let base64;
+
+    if (this.isNode) {
+        base64 = Buffer.from(
+            uint8.buffer,
+            uint8.byteOffset,
+            uint8.byteLength
+        ).toString("base64");
+    } else {
         let binary = "";
         const chunkSize = 0x8000;
+
         for (let i = 0; i < uint8.length; i += chunkSize) {
-            binary += String.fromCharCode(...uint8.subarray(i, i + chunkSize));
+            binary += String.fromCharCode(
+                ...uint8.subarray(i, i + chunkSize)
+            );
         }
-        return btoa(binary);
+
+        base64 = btoa(binary);
     }
 
-    static fromBase64(base64) {
-        if (this.isNode) {
-            return new Uint8Array(Buffer.from(base64, "base64"));
-        }
-        const binary = atob(base64);
-        const arr = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) {
-            arr[i] = binary.charCodeAt(i);
-        }
-        return arr;
+    if (urlSafe) {
+        base64 = base64
+            .replace(/\+/g, "-")
+            .replace(/\//g, "_");
     }
+
+    return padding ? base64 : base64.replace(/=+$/, "");
+}
+
+static fromBase64(base64, { urlSafe = false } = {}) {
+    if (typeof base64 !== "string") {
+        throw new TypeError("Base64 input must be a string");
+    }
+
+    let normalized = base64.trim();
+
+    if (urlSafe) {
+        normalized = normalized
+            .replace(/-/g, "+")
+            .replace(/_/g, "/");
+    }
+
+    if (
+        !/^[A-Za-z0-9+/]*={0,2}$/.test(normalized) ||
+        normalized.length % 4 === 1
+    ) {
+        throw new Error("Invalid Base64 format");
+    }
+
+    normalized = normalized.replace(/=+$/, "");
+
+    if (normalized.length % 4 === 1) {
+        throw new Error("Invalid Base64 length");
+    }
+
+    normalized += "=".repeat((4 - normalized.length % 4) % 4);
+
+    try {
+        let bytes;
+
+        if (this.isNode) {
+            const buffer = Buffer.from(normalized, "base64");
+
+            // Reject malformed encodings
+            if (buffer.toString("base64") !== normalized) {
+                throw new Error("Invalid Base64 encoding");
+            }
+
+            bytes = new Uint8Array(buffer);
+        } else {
+            const binary = atob(normalized);
+            bytes = new Uint8Array(binary.length);
+
+            for (let i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+            }
+        }
+
+        return bytes;
+
+    } catch (err) {
+        throw new Error(`Base64 decoding failed: ${err.message}`);
+    }
+}
 
     /* -------------------------------------------------------
        GZIP / BROTLI (Browser + Node.js)
