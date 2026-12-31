@@ -11,17 +11,76 @@ class ServiceRegistry extends EventEmitter {
         this.roundRobinIndex = new Map();
         this.metrics = new Map();
 
-        // Config
-        this.healthCheckInterval = options.healthCheckInterval || 5000;
-        this.maxRetries = options.maxRetries || 3;
-        this.requestTimeout = options.requestTimeout || 3000;
+        // Configuration
+        this.healthCheckInterval = options.healthCheckInterval ?? 5000;
+        this.maxRetries = options.maxRetries ?? 3;
+        this.requestTimeout = options.requestTimeout ?? 3000;
 
-        // Auto health checker
-        this.healthInterval = setInterval(
-            () => this.checkAllHealth(),
-            this.healthCheckInterval
-        );
+        this.maxServices = options.maxServices ?? 1000;
+        this.circuitBreakerThreshold = options.circuitBreakerThreshold ?? 5;
+        this.circuitBreakerResetTime = options.circuitBreakerResetTime ?? 30000;
+
+        this.enableHealthChecks = options.enableHealthChecks !== false;
+        this.enableMetrics = options.enableMetrics !== false;
+        this.autoRecover = options.autoRecover !== false;
+
+        // Lifecycle
+        this.startedAt = Date.now();
+        this.destroyed = false;
+        this.healthInterval = null;
+
+        // Request tracking
+        this.activeRequests = new Map();
+
+        // Registry statistics
+        this.stats = {
+            registered: 0,
+            unregistered: 0,
+            requests: 0,
+            successes: 0,
+            failures: 0,
+            retries: 0,
+            healthChecks: 0,
+            healthy: 0,
+            unhealthy: 0
+        };
+
+        // Health monitoring
+        if (this.enableHealthChecks && this.healthCheckInterval > 0) {
+            this.healthInterval = setInterval(() => {
+                if (!this.destroyed) {
+                    this.checkAllHealth().catch(error => {
+                        this.emit("healthCheckError", error);
+                    });
+                }
+            }, this.healthCheckInterval);
+
+            this.healthInterval.unref?.();
+        }
+
+        // Initial configuration validation
+        if (
+            !Number.isInteger(this.maxRetries) ||
+            this.maxRetries < 0
+        ) {
+            throw new RangeError("maxRetries must be a non-negative integer");
+        }
+
+        if (
+            !Number.isFinite(this.requestTimeout) ||
+            this.requestTimeout < 0
+        ) {
+            throw new RangeError("requestTimeout must be non-negative");
+        }
+
+        if (
+            !Number.isInteger(this.maxServices) ||
+            this.maxServices < 1
+        ) {
+            throw new RangeError("maxServices must be a positive integer");
+        }
     }
+}
 
     /**
      * Generate unique instance ID
