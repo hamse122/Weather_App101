@@ -49,19 +49,52 @@ const caf =
     globalThis.cancelAnimationFrame?.bind(globalThis) ??
     (id => clearTimeout(id));
 
-/* -------------------- Utilities -------------------- */
+/* -------------------- Utilities (v2) -------------------- */
 
-const clamp = (value, min = 0, max = 1) =>
-    Math.min(max, Math.max(min, value));
+const clamp = (value, min = 0, max = 1) => {
+    if (![value, min, max].every(Number.isFinite)) {
+        throw new TypeError("Clamp arguments must be finite numbers");
+    }
 
-const lerp = (start, end, progress) =>
-    start + (end - start) * progress;
+    if (min > max) {
+        throw new RangeError("Minimum cannot exceed maximum");
+    }
 
-const inverseLerp = (start, end, value) =>
-    start === end ? 0 : (value - start) / (end - start);
+    return Math.min(max, Math.max(min, value));
+};
 
-const mapRange = (value, inMin, inMax, outMin, outMax) =>
-    lerp(outMin, outMax, clamp(inverseLerp(inMin, inMax, value)));
+const lerp = (start, end, progress) => {
+    if (![start, end, progress].every(Number.isFinite)) {
+        throw new TypeError("Lerp arguments must be finite numbers");
+    }
+
+    return start + (end - start) * progress;
+};
+
+const inverseLerp = (start, end, value) => {
+    if (![start, end, value].every(Number.isFinite)) {
+        throw new TypeError("InverseLerp arguments must be finite numbers");
+    }
+
+    return start === end ? 0 : (value - start) / (end - start);
+};
+
+const mapRange = (
+    value,
+    inMin,
+    inMax,
+    outMin,
+    outMax,
+    shouldClamp = true
+) => {
+    const progress = inverseLerp(inMin, inMax, value);
+
+    return lerp(
+        outMin,
+        outMax,
+        shouldClamp ? clamp(progress) : progress
+    );
+};
 
 /* -------------------- Easing -------------------- */
 
